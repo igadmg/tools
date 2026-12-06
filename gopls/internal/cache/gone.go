@@ -47,6 +47,7 @@ type goneOverlayFile struct {
 type goneOverlay struct {
 	gone    map[string]string // .gone path -> materialized file
 	virtual map[string]string // .gone path -> virtual .go path
+	source  map[string]string // virtual .go path -> .gone path
 	replace map[string]string // virtual .go path -> materialized file
 }
 
@@ -88,10 +89,12 @@ func goneManifest() *goneOverlay {
 	state := &goneOverlay{
 		gone:    make(map[string]string, len(ov.Gone)),
 		virtual: make(map[string]string, len(ov.Gone)),
+		source:  make(map[string]string, len(ov.Gone)),
 		replace: make(map[string]string, len(ov.Replace)),
 	}
 	for gone, virtual := range ov.Gone {
 		state.virtual[gone] = virtual
+		state.source[virtual] = gone
 		if real, ok := ov.Replace[virtual]; ok {
 			state.gone[gone] = real
 		}
@@ -120,6 +123,28 @@ func goneVirtualPath(path string) (string, bool) {
 		return virtual, ok
 	}
 	return "", false
+}
+
+// goneSourceForVirtual reports the .gone source a virtual generated file
+// stands for. The go list overlay compiles the virtual file; the client only
+// knows the .gone path, so metadata and packages are rewritten to it.
+func goneSourceForVirtual(path string) (string, bool) {
+	if ov := goneManifest(); ov != nil {
+		source, ok := ov.source[path]
+		return source, ok
+	}
+	return "", false
+}
+
+// goneSourceURIs maps the virtual generated files of a package to their
+// .gone sources.
+func goneSourceURIs(uris []protocol.DocumentURI) []protocol.DocumentURI {
+	for i, uri := range uris {
+		if source, ok := goneSourceForVirtual(uri.Path()); ok {
+			uris[i] = protocol.URIFromPath(source)
+		}
+	}
+	return uris
 }
 
 // goneReplacementPath reports the materialized file behind a virtual path.

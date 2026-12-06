@@ -98,13 +98,77 @@ type Mapper struct {
 	lineStart []int // byte offset of start of ith line (0-based); last=EOF iff \n-terminated
 	nonASCII  bool
 
+	// GONE: the content is materialized Go, while the client's positions are
+	// in the .gone source. These maps translate lines between the two.
+	goneToMat map[uint32]uint32 // .gone line -> materialized line, 0-based
+	matToGone map[uint32]uint32 // materialized line -> .gone line, 0-based
+	goneFile  *token.File       // parsed materialized file with //line directives
+
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
 }
 
+// Gone line maps registered by the parser, so that every mapper created for a
+// .gone source (not only the package's parse mapper) translates positions.
+var (
+	goneMapsMu sync.Mutex
+	goneMaps   = make(map[DocumentURI]*goneInfo)
+)
+
+// SetGoneLines records the .gone <-> materialized line maps for a file.
+func SetGoneLines(uri DocumentURI, tf *token.File, goneToMat, matToGone map[uint32]uint32) {
+	goneMapsMu.Lock()
+	defer goneMapsMu.Unlock()
+	goneMaps[uri] = &goneInfo{tf: tf, toMat: goneToMat, toGone: matToGone}
+}
+
+type goneInfo struct {
+	tf     *token.File
+	toMat  map[uint32]uint32
+	toGone map[uint32]uint32
+}
+
 // NewMapper creates a new mapper for the given URI and content.
 func NewMapper(uri DocumentURI, content []byte) *Mapper {
-	return &Mapper{URI: uri, Content: content}
+	m := &Mapper{URI: uri, Content: content}
+	goneMapsMu.Lock()
+	info, ok := goneMaps[uri]
+	goneMapsMu.Unlock()
+	if ok {
+		m.SetGoneLines(info.toMat, info.toGone)
+		m.SetGoneFile(info.tf)
+	}
+	return m
+}
+
+// SetGoneLines makes the mapper translate between the .gone source the client
+// sees and the materialized Go text gopls parses.
+func (m *Mapper) SetGoneLines(goneToMat, matToGone map[uint32]uint32) {
+	m.goneToMat = goneToMat
+	m.matToGone = matToGone
+}
+
+// SetGoneFile attaches the parsed file so outgoing positions can ask the
+// //line directives directly.
+func (m *Mapper) SetGoneFile(tf *token.File) {
+	m.goneFile = tf
+}
+
+// goneLine returns the materialized line of a .gone line, extrapolating past
+// the last mapped line.
+func (m *Mapper) goneLine(line uint32) uint32 {
+	if m.goneToMat == nil {
+		return line
+	}
+	if mat, ok := m.goneToMat[line]; ok {
+		return mat
+	}
+	for l := int(line) - 1; l >= 0; l-- {
+		if mat, ok := m.goneToMat[uint32(l)]; ok {
+			return mat + (line - uint32(l))
+		}
+	}
+	return line
 }
 
 // initLines populates the lineStart table.
@@ -184,6 +248,25 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 
 // OffsetPosition converts a byte offset to a protocol (UTF-16) position.
 func (m *Mapper) OffsetPosition(offset int) (Position, error) {
+	pos, err := m.offsetPosition(offset)
+	if err != nil {
+		return pos, err
+	}
+	if m.goneFile != nil && int(pos.Line) < m.goneFile.LineCount() {
+		start := m.goneFile.PositionFor(m.goneFile.LineStart(int(pos.Line)+1), true)
+		if start.Filename != "" && start.Line > 0 {
+			pos.Line = uint32(start.Line - 1)
+			pos.Character += uint32(start.Column - 1)
+		}
+	} else if m.matToGone != nil {
+		if line, ok := m.matToGone[pos.Line]; ok {
+			pos.Line = line
+		}
+	}
+	return pos, nil
+}
+
+func (m *Mapper) offsetPosition(offset int) (Position, error) {
 	if !(0 <= offset && offset <= len(m.Content)) {
 		return Position{}, fmt.Errorf("invalid offset %d (want 0-%d)", offset, len(m.Content))
 	}
@@ -264,6 +347,29 @@ func (m *Mapper) RangeOffsets(r Range) (int, int, error) {
 
 // PositionOffset converts a protocol (UTF-16) position to a byte offset.
 func (m *Mapper) PositionOffset(p Position) (int, error) {
+	if m.goneToMat != nil {
+		p.Line = m.goneLine(p.Line)
+		off, err := m.positionOffset(p)
+		if err == nil {
+			return off, nil
+		}
+		// A .gone line may be shorter or absent in the materialized text;
+		// clamp to the end of the mapped line instead of failing the request.
+		m.initLines()
+		if p.Line < uint32(len(m.lineStart)) {
+			start := m.lineStart[p.Line]
+			end := start
+			for end < len(m.Content) && m.Content[end] != '\n' {
+				end++
+			}
+			return end, nil
+		}
+		return off, err
+	}
+	return m.positionOffset(p)
+}
+
+func (m *Mapper) positionOffset(p Position) (int, error) {
 	m.initLines()
 
 	// Validate line number.

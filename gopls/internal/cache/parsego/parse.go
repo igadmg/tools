@@ -22,6 +22,7 @@ import (
 	"go/token"
 	"reflect"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/gopls/internal/label"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -121,6 +122,9 @@ func Parse(ctx context.Context, fset *token.FileSet, uri protocol.DocumentURI, s
 	}
 	assert(file != nil, "nil *ast.File")
 
+	mapper := protocol.NewMapper(uri, src)
+	setGoneMapper(mapper, fset, tok)
+
 	return &File{
 		URI:      uri,
 		Mode:     mode,
@@ -129,7 +133,7 @@ func Parse(ctx context.Context, fset *token.FileSet, uri protocol.DocumentURI, s
 		fixedAST: fixedAST,
 		File:     file,
 		Tok:      tok,
-		Mapper:   protocol.NewMapper(uri, src),
+		Mapper:   mapper,
 		ParseErr: parseErr,
 	}, fixes
 }
@@ -935,4 +939,36 @@ func replaceNode(parent, oldChild, newChild ast.Node) bool {
 	}
 
 	return false
+}
+
+// setGoneMapper teaches the mapper the line correspondence between the .gone
+// source (what the client sees) and the materialized Go text (what gopls
+// parsed). The materializer emits a //line directive before every top-level
+// declaration, so the token.File already maps materialized lines to .gone
+// lines; this inverts the mapping for client requests.
+func setGoneMapper(mapper *protocol.Mapper, fset *token.FileSet, tok *token.File) {
+	if !strings.HasSuffix(mapper.URI.Path(), ".gone") {
+		return
+	}
+	toMat := make(map[uint32]uint32)
+	toGone := make(map[uint32]uint32)
+	for line := 1; line <= tok.LineCount(); line++ {
+		pos := fset.PositionFor(tok.LineStart(line), true)
+		if pos.Filename != mapper.URI.Path() {
+			continue
+		}
+		// The first materialized line with a source line is the user's own
+		// declaration; later ones are generated code that inherited the
+		// position and only skew the mapping.
+		if _, ok := toMat[uint32(pos.Line-1)]; !ok {
+			toMat[uint32(pos.Line-1)] = uint32(line - 1)
+		}
+		if _, ok := toGone[uint32(line-1)]; !ok {
+			toGone[uint32(line-1)] = uint32(pos.Line - 1)
+		}
+	}
+	if len(toMat) > 0 {
+		mapper.SetGoneLines(toMat, toGone)
+		protocol.SetGoneLines(mapper.URI, tok, toMat, toGone)
+	}
 }

@@ -262,6 +262,14 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 		buildMetadata(newMetadata, cfg.Dir, standalone, pkg)
 	}
 
+	// GONE-HOOK: the package was compiled from virtual .go files generated
+	// from .gone sources; give the editor the .gone identity so diagnostics,
+	// navigation and semantic tokens point at the source file.
+	for _, mp := range newMetadata {
+		mp.CompiledGoFiles = goneSourceURIs(mp.CompiledGoFiles)
+		mp.GoFiles = goneSourceURIs(mp.GoFiles)
+	}
+
 	s.mu.Lock()
 
 	// Assert the invariant s.packages.Get(id).m == s.meta.metadata[id].
