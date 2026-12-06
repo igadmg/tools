@@ -102,7 +102,8 @@ type Mapper struct {
 	// in the .gone source. These maps translate lines between the two.
 	goneToMat map[uint32]uint32 // .gone line -> materialized line, 0-based
 	matToGone map[uint32]uint32 // materialized line -> .gone line, 0-based
-	goneFile  *token.File       // parsed materialized file with //line directives
+	goneFile   *token.File       // parsed materialized file with //line directives
+	goneSource []byte            // the .gone text the client edits
 
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
@@ -111,22 +112,37 @@ type Mapper struct {
 // Gone line maps registered by the parser, so that every mapper created for a
 // .gone source (not only the package's parse mapper) translates positions.
 var (
-	goneMapsMu sync.Mutex
-	goneMaps   = make(map[DocumentURI]*goneInfo)
+	goneMapsMu  sync.Mutex
+	goneMaps    = make(map[DocumentURI]*goneInfo)
+	goneSources = make(map[DocumentURI][]byte)
 )
 
 // SetGoneLines records the .gone <-> materialized line maps for a file.
 func SetGoneLines(uri DocumentURI, tf *token.File, goneToMat, matToGone map[uint32]uint32) {
 	goneMapsMu.Lock()
 	defer goneMapsMu.Unlock()
-	goneMaps[uri] = &goneInfo{tf: tf, toMat: goneToMat, toGone: matToGone}
+	goneMaps[uri] = &goneInfo{tf: tf, toMat: goneToMat, toGone: matToGone, source: goneSources[uri]}
 }
 
 type goneInfo struct {
 	tf     *token.File
 	toMat  map[uint32]uint32
 	toGone map[uint32]uint32
+	source []byte
 }
+
+// SetGoneSource records the client's .gone text for a file, so requests can
+// be resolved by the identifier under the cursor instead of a line guess.
+func SetGoneSource(uri DocumentURI, content []byte) {
+	goneMapsMu.Lock()
+	defer goneMapsMu.Unlock()
+	goneSources[uri] = content
+	if info, ok := goneMaps[uri]; ok {
+		info.source = content
+	}
+}
+
+func (m *Mapper) SetGoneSource(content []byte) { m.goneSource = content }
 
 // NewMapper creates a new mapper for the given URI and content.
 func NewMapper(uri DocumentURI, content []byte) *Mapper {
@@ -137,6 +153,11 @@ func NewMapper(uri DocumentURI, content []byte) *Mapper {
 	if ok {
 		m.SetGoneLines(info.toMat, info.toGone)
 		m.SetGoneFile(info.tf)
+		source := info.source
+		if source == nil {
+			source = goneSources[uri]
+		}
+		m.SetGoneSource(source)
 	}
 	return m
 }
@@ -347,6 +368,11 @@ func (m *Mapper) RangeOffsets(r Range) (int, int, error) {
 
 // PositionOffset converts a protocol (UTF-16) position to a byte offset.
 func (m *Mapper) PositionOffset(p Position) (int, error) {
+	if m.goneSource != nil && m.goneFile != nil {
+		if off, ok := m.goneTokenOffset(p); ok {
+			return off, nil
+		}
+	}
 	if m.goneToMat != nil {
 		p.Line = m.goneLine(p.Line)
 		off, err := m.positionOffset(p)
@@ -471,4 +497,93 @@ func LocationTextDocumentPositionParams(loc Location) TextDocumentPositionParams
 		Range:        loc.Range,
 		Position:     loc.Range.Start, // not used
 	}
+}
+
+func isGoneIdent(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// goneTokenOffset maps a client position in the .gone source to the offset of
+// the same identifier in the materialized text. Line arithmetic is not enough
+// once a declaration is expanded, but the identifier under the cursor is a
+// reliable anchor.
+func (m *Mapper) goneTokenOffset(p Position) (int, bool) {
+	src := m.goneSource
+	line := int(p.Line)
+	start := 0
+	for i := 0; i < line; i++ {
+		j := bytes.IndexByte(src[start:], '\n')
+		if j < 0 {
+			return 0, false
+		}
+		start += j + 1
+	}
+	end := len(src)
+	if j := bytes.IndexByte(src[start:], '\n'); j >= 0 {
+		end = start + j
+	}
+	col := start + int(p.Character)
+	if col > end {
+		col = end
+	}
+	if col < start {
+		col = start
+	}
+	identStart := col
+	for identStart > start && isGoneIdent(src[identStart-1]) {
+		identStart--
+	}
+	identEnd := identStart
+	for identEnd < end && isGoneIdent(src[identEnd]) {
+		identEnd++
+	}
+	if identStart == identEnd {
+		return 0, false
+	}
+	token := string(src[identStart:identEnd])
+	delta := col - identStart
+
+	best, bestDistance := -1, int(^uint(0)>>1)
+	for off := 0; off+len(token) <= len(m.Content); {
+		j := bytes.Index(m.Content[off:], []byte(token))
+		if j < 0 {
+			break
+		}
+		off += j
+		before := off == 0 || !isGoneIdent(m.Content[off-1])
+		after := off+len(token) == len(m.Content) || !isGoneIdent(m.Content[off+len(token)])
+		if before && after {
+			// Identifiers in comments are not objects; skip them.
+			lineStart := off
+			for lineStart > 0 && m.Content[lineStart-1] != '\n' {
+				lineStart--
+			}
+			if bytes.Contains(m.Content[lineStart:off], []byte("//")) {
+				off += len(token)
+				continue
+			}
+			pos := m.goneFile.Pos(off)
+			if pos.IsValid() {
+				srcLine := m.goneFile.PositionFor(pos, true).Line
+				distance := srcLine - (line + 1)
+				if distance < 0 {
+					distance = -distance
+				}
+				if distance < bestDistance {
+					best, bestDistance = off, distance
+				}
+				if distance == 0 {
+					break
+				}
+			}
+		}
+		off += len(token)
+	}
+	if best < 0 {
+		return 0, false
+	}
+	if delta > len(token) {
+		delta = len(token)
+	}
+	return best + delta, true
 }

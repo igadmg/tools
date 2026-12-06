@@ -1100,6 +1100,9 @@ func (fs *overlayFS) updateOverlays(ctx context.Context, changes []file.Modifica
 		// view and file kind (but we don't know why).
 
 		fs.overlays[c.URI] = o
+		if strings.HasSuffix(c.URI.Path(), ".gone") {
+			protocol.SetGoneSource(c.URI, o.content)
+		}
 	}
 
 	return replaced, nil
