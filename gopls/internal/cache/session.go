@@ -435,7 +435,7 @@ func (s *Session) SnapshotOf(ctx context.Context, uri protocol.DocumentURI) (*Sn
 		//
 		// Any view can load a command-line-arguments package; aggregate those into
 		// views[0] below.
-		for _, pkg := range g.ForFile[uri] {
+		for _, pkg := range metadataForFile(g, uri) {
 			if !metadata.IsCommandLineArguments(pkg.ID) || pkg.Standalone {
 				return snapshot, release, nil
 			}

@@ -151,10 +151,18 @@ func (p *Package) FileEnclosing(pos token.Pos) (*parsego.File, error) {
 }
 
 func (pkg *syntaxPackage) File(uri protocol.DocumentURI) (*parsego.File, error) {
+	// A .gone source is compiled through its virtual materialized file, which
+	// is what the package's file list holds.
+	uris := []protocol.DocumentURI{uri}
+	if virtual, ok := goneVirtualPath(uri.Path()); ok {
+		uris = append(uris, protocol.URIFromPath(virtual))
+	}
 	for _, files := range [...][]*parsego.File{pkg.compiledGoFiles, pkg.goFiles} {
 		for _, pgf := range files {
-			if pgf.URI == uri {
-				return pgf, nil
+			for _, u := range uris {
+				if pgf.URI == u {
+					return pgf, nil
+				}
 			}
 		}
 	}

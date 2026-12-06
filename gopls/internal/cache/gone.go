@@ -10,23 +10,29 @@
 //	{"Replace": {"<pkg>/zz_gone_materialized_0_x.go": "<cache>/x.go"},
 //	 "Gone":    {"<pkg>/x.gone": "<pkg>/zz_gone_materialized_0_x.go"}}
 //
-// gopls reads that manifest from the path in $GONE_OVERLAY, and when asked
-// for a .gone file it answers with the materialized Go text instead. The
-// position mapping back to the .gone source comes from the //line directives
-// the materializer writes, so token.File already reports .gone coordinates.
+// gopls reads that manifest from the path in $GONE_OVERLAY and treats the
+// virtual generated files as if they were on disk:
 //
-// The overlay is read once per process; the extension restarts gonepls (or
-// the driver rewrites the manifest and the next snapshot re-reads the files
-// from disk) after regenerating.
+//   - the go list overlay gets the materialized text, so the package loads;
+//   - the metadata graph is asked for the .gone source when the virtual file
+//     is the one go list reports;
+//   - reads of both the .gone path and the virtual path answer with the
+//     materialized Go text.
+//
+// The manifest is re-read when it changes, so a rebuild through `gone` is
+// picked up by the next snapshot without restarting the server.
 
 package cache
 
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
@@ -37,44 +43,135 @@ type goneOverlayFile struct {
 	Gone    map[string]string `json:"Gone"`    // .gone path -> virtual .go path
 }
 
+// goneOverlay is the manifest indexed the way gopls asks questions.
+type goneOverlay struct {
+	gone    map[string]string // .gone path -> materialized file
+	virtual map[string]string // .gone path -> virtual .go path
+	replace map[string]string // virtual .go path -> materialized file
+}
+
 var (
-	goneOnce  sync.Once
-	goneFiles map[string]string // .gone path -> materialized .go file on disk
+	goneMu    sync.Mutex
+	goneState *goneOverlay
+	goneMod   time.Time
+	goneSize  int64
 )
+
+// goneManifest returns the current manifest, reloading it when the file
+// changes. It reports nil when GONE_OVERLAY is unset or unreadable.
+func goneManifest() *goneOverlay {
+	name := os.Getenv("GONE_OVERLAY")
+	if name == "" {
+		return nil
+	}
+	fi, err := os.Stat(name)
+	if err != nil {
+		return nil
+	}
+
+	goneMu.Lock()
+	defer goneMu.Unlock()
+
+	if goneState != nil && goneMod.Equal(fi.ModTime()) && goneSize == fi.Size() {
+		return goneState
+	}
+
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return nil
+	}
+	var ov goneOverlayFile
+	if err := json.Unmarshal(data, &ov); err != nil {
+		return nil
+	}
+
+	state := &goneOverlay{
+		gone:    make(map[string]string, len(ov.Gone)),
+		virtual: make(map[string]string, len(ov.Gone)),
+		replace: make(map[string]string, len(ov.Replace)),
+	}
+	for gone, virtual := range ov.Gone {
+		state.virtual[gone] = virtual
+		if real, ok := ov.Replace[virtual]; ok {
+			state.gone[gone] = real
+		}
+	}
+	for virtual, real := range ov.Replace {
+		state.replace[virtual] = real
+	}
+	goneState, goneMod, goneSize = state, fi.ModTime(), fi.Size()
+	return state
+}
 
 // goneMaterializedPath reports the materialized Go file for a .gone path.
 func goneMaterializedPath(path string) (string, bool) {
-	goneOnce.Do(func() {
-		name := os.Getenv("GONE_OVERLAY")
-		if name == "" {
-			return
-		}
-		data, err := os.ReadFile(name)
-		if err != nil {
-			return
-		}
-		var ov goneOverlayFile
-		if err := json.Unmarshal(data, &ov); err != nil {
-			return
-		}
-		files := make(map[string]string, len(ov.Gone))
-		for gone, virtual := range ov.Gone {
-			if real, ok := ov.Replace[virtual]; ok {
-				files[gone] = real
-			}
-		}
-		goneFiles = files
-	})
-	if goneFiles == nil {
-		return "", false
+	if ov := goneManifest(); ov != nil {
+		real, ok := ov.gone[path]
+		return real, ok
 	}
-	real, ok := goneFiles[path]
-	return real, ok
+	return "", false
 }
 
-// A goneFile is the materialized view of a .gone source. It is never saved
-// to disk, so SameContentsOnDisk is false and it takes no part in overlays
-// sent to go/packages.
+// goneVirtualPath reports the virtual generated .go path a .gone source is
+// materialized to, the path go list reports in its file lists.
+func goneVirtualPath(path string) (string, bool) {
+	if ov := goneManifest(); ov != nil {
+		virtual, ok := ov.virtual[path]
+		return virtual, ok
+	}
+	return "", false
+}
+
+// goneReplacementPath reports the materialized file behind a virtual path.
+func goneReplacementPath(path string) (string, bool) {
+	if ov := goneManifest(); ov != nil {
+		real, ok := ov.replace[path]
+		return real, ok
+	}
+	return "", false
+}
+
+// goneReplacementContents returns the materialized text of the virtual
+// generated files for the go list overlay.
+func goneReplacementContents() map[string][]byte {
+	ov := goneManifest()
+	if ov == nil {
+		return nil
+	}
+	// A GOROOT .gone file is reported by go list as GoneFiles and compiled
+	// directly; overlaying a second virtual copy would declare everything
+	// twice.
+	gorootSrc := filepath.Join(os.Getenv("GOROOT"), "src")
+
+	out := make(map[string][]byte, len(ov.replace))
+	for virtual, real := range ov.replace {
+		if gorootSrc != "" && strings.HasPrefix(virtual, gorootSrc+string(filepath.Separator)) {
+			continue
+		}
+		if data, err := os.ReadFile(real); err == nil {
+			out[virtual] = data
+		}
+	}
+	return out
+}
+
+// metadataForFile returns the packages containing uri. A .gone source is not
+// in go list's file list (its materialized .go file is), so fall back to the
+// virtual file.
+func metadataForFile(g *metadata.Graph, uri protocol.DocumentURI) []*metadata.Package {
+	if pkgs := g.ForFile[uri]; len(pkgs) > 0 {
+		return pkgs
+	}
+	if virtual, ok := goneVirtualPath(uri.Path()); ok {
+		return g.ForFile[protocol.URIFromPath(virtual)]
+	}
+	return nil
+}
+
+// A goneFile is the materialized view of a .gone source or of a virtual
+// generated file. It is never saved to disk, so SameContentsOnDisk is false
+// and it takes no part in overlays sent to go/packages (the manifest itself
+// provides the go list overlay).
 type goneFile struct {
 	uri     protocol.DocumentURI
 	content []byte
@@ -96,7 +193,17 @@ func (f *goneFile) Identity() file.Identity {
 // readGoneFile returns the materialized handle for a .gone URI, if the
 // overlay manifest covers it.
 func readGoneFile(uri protocol.DocumentURI) (file.Handle, bool) {
-	real, ok := goneMaterializedPath(uri.Path())
+	return readMaterialized(uri, goneMaterializedPath)
+}
+
+// readGoneReplacement returns the materialized handle for a virtual generated
+// .go URI, if the overlay manifest covers it.
+func readGoneReplacement(uri protocol.DocumentURI) (file.Handle, bool) {
+	return readMaterialized(uri, goneReplacementPath)
+}
+
+func readMaterialized(uri protocol.DocumentURI, lookup func(string) (string, bool)) (file.Handle, bool) {
+	real, ok := lookup(uri.Path())
 	if !ok {
 		return nil, false
 	}

@@ -498,7 +498,7 @@ func (s *Snapshot) GoCommandInvocation(allowNetwork AllowNetwork, dir, verb stri
 // effective content, for each unsaved editor buffer, in the same form
 // as [packages.Cfg]'s Overlay field.
 func (s *Snapshot) buildOverlays() map[string][]byte {
-	overlays := make(map[string][]byte)
+	overlays := goneReplacementContents()
 	for _, overlay := range s.Overlays() {
 		if overlay.saved {
 			continue
@@ -713,7 +713,7 @@ func (s *Snapshot) MetadataForFile(ctx context.Context, uri protocol.DocumentURI
 	s.mu.Lock()
 
 	// Start with the set of package associations derived from the last load.
-	pkgs := s.meta.ForFile[uri]
+	pkgs := metadataForFile(s.meta, uri)
 
 	shouldLoad := false // whether any packages containing uri are marked 'shouldLoad'
 	for _, pkg := range pkgs {
@@ -765,7 +765,7 @@ func (s *Snapshot) MetadataForFile(ctx context.Context, uri protocol.DocumentURI
 	defer s.mu.Unlock()
 	// TODO(rfindley): is there any reason not to make the sorting below the
 	// canonical sorting, so that we don't need to mutate this slice?
-	metas := slices.Clone(s.meta.ForFile[uri])
+	metas := slices.Clone(metadataForFile(s.meta, uri))
 
 	// Metadata is only ever added by loading,
 	// so if we get here and still have

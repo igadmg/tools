@@ -371,6 +371,9 @@ type jsonPackage struct {
 	Export            string
 	GoFiles           []string
 	CompiledGoFiles   []string
+	GoneFiles         []string // GONE-HOOK: .gone sources, reported apart from GoFiles
+	Standard          bool
+	Goroot            bool
 	IgnoredGoFiles    []string
 	IgnoredOtherFiles []string
 	EmbedPatterns     []string
@@ -587,6 +590,14 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 			}
 		}
 
+		// GONE-HOOK: a standard library .gone source is compiled directly, and
+		// go list reports it apart from the Go files. gopls needs it in the
+		// compiled file list to type-check the package; other packages get
+		// their materialized .go files through the driver's overlay instead.
+		if (p.Standard || p.Goroot) && len(p.GoneFiles) > 0 {
+			pkg.CompiledGoFiles = append(pkg.CompiledGoFiles, absJoin(p.Dir, p.GoneFiles)...)
+		}
+
 		// Work around https://golang.org/issue/28749:
 		// cmd/go puts assembly, C, and C++ files in CompiledGoFiles.
 		// Remove files from CompiledGoFiles that are non-go files
@@ -594,7 +605,7 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 		if len(pkg.CompiledGoFiles) > 0 {
 			out := pkg.CompiledGoFiles[:0]
 			for _, f := range pkg.CompiledGoFiles {
-				if ext := filepath.Ext(f); ext != ".go" && ext != "" { // ext == "" means the file is from the cache, so probably cgo-processed file
+				if ext := filepath.Ext(f); ext != ".go" && ext != ".gone" && ext != "" { // ext == "" means the file is from the cache, so probably cgo-processed file
 					continue
 				}
 				out = append(out, f)
@@ -816,6 +827,9 @@ func jsonFlag(cfg *Config, goVersion int) string {
 		}
 	}
 	addFields("Name", "ImportPath", "Error") // These fields are always needed
+	// GONE-HOOK: .gone sources are reported apart from GoFiles, and the
+	// standard library compiles them directly.
+	addFields("GoneFiles", "Standard", "Goroot")
 	if cfg.Mode&NeedFiles != 0 || cfg.Mode&(NeedTypes|NeedTypesInfo) != 0 {
 		addFields("Dir", "GoFiles", "IgnoredGoFiles", "IgnoredOtherFiles", "CFiles",
 			"CgoFiles", "CXXFiles", "MFiles", "HFiles", "FFiles", "SFiles",

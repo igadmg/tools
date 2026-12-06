@@ -46,6 +46,9 @@ func (fs *overlayFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (fi
 	if h, ok := readGoneFile(uri); ok {
 		return h, nil
 	}
+	if h, ok := readGoneReplacement(uri); ok {
+		return h, nil
+	}
 
 	fs.mu.Lock()
 	overlay, ok := fs.overlays[uri]
