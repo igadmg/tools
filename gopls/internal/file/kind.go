@@ -62,6 +62,8 @@ func KindForLang(langID protocol.LanguageKind) Kind {
 	switch langID {
 	case "go":
 		return Go
+	case "gone": // GONE: see gopls/internal/cache/gone.go
+		return Go
 	case "go.mod":
 		return Mod
 	case "go.sum":

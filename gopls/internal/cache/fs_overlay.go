@@ -41,6 +41,12 @@ func (fs *overlayFS) Overlays() []*overlay {
 }
 
 func (fs *overlayFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (file.Handle, error) {
+	// A .gone source is served as the Go text the GONE compiler materialized
+	// from it; the editor buffer holds GONE syntax, which gopls cannot parse.
+	if h, ok := readGoneFile(uri); ok {
+		return h, nil
+	}
+
 	fs.mu.Lock()
 	overlay, ok := fs.overlays[uri]
 	fs.mu.Unlock()

@@ -324,7 +324,7 @@ func fileKind(fh file.Handle) file.Kind {
 
 	fext := filepath.Ext(fh.URI().Path())
 	switch fext {
-	case ".go":
+	case ".go", ".gone": // GONE: .gone is Go source, materialized by the toolchain
 		return file.Go
 	case ".mod":
 		return file.Mod
