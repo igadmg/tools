@@ -1122,6 +1122,14 @@ func (cli *client) Close() error {
 // Precondition: the URIs of Location and Mapper match.
 func (f *cmdFile) locationSpan(loc protocol.Location) (span, error) {
 	// TODO(adonovan): check that l.URI matches m.URI.
+	// A .gone file is parsed as materialized Go, but the locations the server
+	// returns for it are already in the client's coordinates: converting them
+	// through the mapper again would map them twice.
+	if f.mapper.IsGone() {
+		start := newPoint(int(loc.Range.Start.Line)+1, int(loc.Range.Start.Character)+1, 0)
+		end := newPoint(int(loc.Range.End.Line)+1, int(loc.Range.End.Character)+1, 0)
+		return newSpan(f.mapper.URI, start, end), nil
+	}
 	return f.rangeSpan(loc.Range)
 }
 
@@ -1167,6 +1175,16 @@ func offsetPoint(m *protocol.Mapper, offset int) (point, error) {
 // spanLocation converts a (UTF-8) span to a protocol (UTF-16) range.
 // Precondition: the URIs of spanLocation and Mapper match.
 func (f *cmdFile) spanLocation(s span) (protocol.Location, error) {
+	// A .gone file's spans are already in the client's coordinates, the same
+	// coordinates the server speaks; mapping them through the materialized
+	// text would apply the gone mapping twice.
+	if f.mapper.IsGone() {
+		rng := protocol.Range{
+			Start: protocol.Position{Line: uint32(s.Start().Line() - 1), Character: uint32(s.Start().Column() - 1)},
+			End:   protocol.Position{Line: uint32(s.End().Line() - 1), Character: uint32(s.End().Column() - 1)},
+		}
+		return f.mapper.URI.Location(rng), nil
+	}
 	rng, err := f.spanRange(s)
 	if err != nil {
 		return protocol.Location{}, err

@@ -162,6 +162,21 @@ func NewMapper(uri DocumentURI, content []byte) *Mapper {
 	return m
 }
 
+// IsGone reports whether the mapper presents a .gone source through the
+// materialized Go text the GONE toolchain produced. Positions the server
+// returns for such a file are already in the client's coordinates.
+func (m *Mapper) IsGone() bool {
+	if m.goneToMat != nil {
+		return true
+	}
+	// The line maps may have been registered after the mapper was created: a
+	// client builds its mapper before it opens the file.
+	goneMapsMu.Lock()
+	defer goneMapsMu.Unlock()
+	_, ok := goneMaps[m.URI]
+	return ok
+}
+
 // SetGoneLines makes the mapper translate between the .gone source the client
 // sees and the materialized Go text gopls parses.
 func (m *Mapper) SetGoneLines(goneToMat, matToGone map[uint32]uint32) {
