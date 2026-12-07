@@ -6,6 +6,9 @@ package protocol_test
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"strings"
 	"testing"
 
@@ -445,5 +448,36 @@ func TestBytesOffset(t *testing.T) {
 		if err == nil && got != test.want {
 			t.Errorf("want %d for %q(Line:%d,Character:%d), but got %d", test.want, test.text, int(test.pos.Line), int(test.pos.Character), got)
 		}
+	}
+}
+
+// TestGoneLineDirectiveWithoutColumn guards the outgoing mapping of a
+// materialized position whose //line directive carries no column.
+//
+// go/token reports Column 0 for such a directive, and the mapping used to add
+// Column-1 to the client position, wrapping the character around (a symbol at
+// column 1 became column -1, which VS Code rejected).
+func TestGoneLineDirectiveWithoutColumn(t *testing.T) {
+	src := []byte("package p\n\n//line /gone/p/x.gone:10\nvar V int\n")
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "x.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := fset.File(f.Pos())
+	if tf == nil {
+		t.Fatal("no token.File")
+	}
+	m := protocol.NewMapper(protocol.URIFromPath("/gone/p/x.gone"), src)
+	m.SetGoneFile(tf)
+
+	spec := f.Decls[0].(*ast.GenDecl).Specs[0].(*ast.ValueSpec)
+	name := spec.Names[0]
+	pos, err := m.OffsetPosition(tf.Offset(name.Pos()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pos.Line != 9 || pos.Character != 4 { // 1-based .gone 10:5
+		t.Errorf("OffsetPosition(name) = %d:%d, want 9:4", pos.Line, pos.Character)
 	}
 }

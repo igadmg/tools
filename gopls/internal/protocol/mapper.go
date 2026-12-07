@@ -100,8 +100,8 @@ type Mapper struct {
 
 	// GONE: the content is materialized Go, while the client's positions are
 	// in the .gone source. These maps translate lines between the two.
-	goneToMat map[uint32]uint32 // .gone line -> materialized line, 0-based
-	matToGone map[uint32]uint32 // materialized line -> .gone line, 0-based
+	goneToMat  map[uint32]uint32 // .gone line -> materialized line, 0-based
+	matToGone  map[uint32]uint32 // materialized line -> .gone line, 0-based
 	goneFile   *token.File       // parsed materialized file with //line directives
 	goneSource []byte            // the .gone text the client edits
 
@@ -277,7 +277,13 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 		start := m.goneFile.PositionFor(m.goneFile.LineStart(int(pos.Line)+1), true)
 		if start.Filename != "" && start.Line > 0 {
 			pos.Line = uint32(start.Line - 1)
-			pos.Character += uint32(start.Column - 1)
+			// A //line directive without a column reports Column 0; only a
+			// directive with one shifts the position inside the line.
+			// A //line directive without a column reports Column 0; only a
+			// directive with one shifts the position inside the line.
+			if start.Column > 0 {
+				pos.Character += uint32(start.Column - 1)
+			}
 		}
 	} else if m.matToGone != nil {
 		if line, ok := m.matToGone[pos.Line]; ok {
@@ -368,8 +374,25 @@ func (m *Mapper) RangeOffsets(r Range) (int, int, error) {
 
 // PositionOffset converts a protocol (UTF-16) position to a byte offset.
 func (m *Mapper) PositionOffset(p Position) (int, error) {
-	if m.goneSource != nil && m.goneFile != nil {
-		if off, ok := m.goneTokenOffset(p); ok {
+	// A mapper is created when its file is parsed, which may happen before the
+	// client opens the .gone source (the source and the parsed file are
+	// registered later). Look them up on demand rather than trusting only what
+	// existed at creation time.
+	src, tf := m.goneSource, m.goneFile
+	if src == nil || tf == nil {
+		goneMapsMu.Lock()
+		if src == nil {
+			src = goneSources[m.URI]
+		}
+		if tf == nil {
+			if info, ok := goneMaps[m.URI]; ok {
+				tf = info.tf
+			}
+		}
+		goneMapsMu.Unlock()
+	}
+	if src != nil && tf != nil {
+		if off, ok := m.goneTokenOffset(p, src, tf); ok {
 			return off, nil
 		}
 	}
@@ -507,8 +530,7 @@ func isGoneIdent(b byte) bool {
 // the same identifier in the materialized text. Line arithmetic is not enough
 // once a declaration is expanded, but the identifier under the cursor is a
 // reliable anchor.
-func (m *Mapper) goneTokenOffset(p Position) (int, bool) {
-	src := m.goneSource
+func (m *Mapper) goneTokenOffset(p Position, src []byte, tf *token.File) (int, bool) {
 	line := int(p.Line)
 	start := 0
 	for i := 0; i < line; i++ {
@@ -562,9 +584,9 @@ func (m *Mapper) goneTokenOffset(p Position) (int, bool) {
 				off += len(token)
 				continue
 			}
-			pos := m.goneFile.Pos(off)
+			pos := tf.Pos(off)
 			if pos.IsValid() {
-				srcLine := m.goneFile.PositionFor(pos, true).Line
+				srcLine := tf.PositionFor(pos, true).Line
 				distance := srcLine - (line + 1)
 				if distance < 0 {
 					distance = -distance

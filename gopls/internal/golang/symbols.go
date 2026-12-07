@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
@@ -34,7 +35,17 @@ func DocumentSymbols(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 	// entirely. VS Code fails to show any symbols if one of the top-level
 	// symbols is missing position information.
 	var symbols []protocol.DocumentSymbol
+	// A .gone source is parsed as the materialized text, which also holds the
+	// toolchain-generated declarations: their //line directives name a
+	// separate .gone.gen.go file, and their positions have no counterpart in
+	// the client's source. Mapping them produced symbols at line 0 (and a
+	// uint32-underflowed column), which made VS Code reject the whole list
+	// ("selectionRange must be contained in fullRange").
+	goneFile := strings.HasSuffix(fh.URI().Path(), ".gone")
 	for _, decl := range pgf.File.Decls {
+		if goneFile && pgf.Tok.PositionFor(decl.Pos(), true).Filename != fh.URI().Path() {
+			continue
+		}
 		switch decl := decl.(type) {
 		case *ast.FuncDecl:
 			if decl.Name.Name == "_" {

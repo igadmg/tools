@@ -969,6 +969,7 @@ func setGoneMapper(mapper *protocol.Mapper, fset *token.FileSet, tok *token.File
 	}
 	if len(toMat) > 0 {
 		mapper.SetGoneLines(toMat, toGone)
+		mapper.SetGoneFile(tok)
 		protocol.SetGoneLines(mapper.URI, tok, toMat, toGone)
 	}
 }
