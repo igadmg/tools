@@ -43,7 +43,7 @@ func DocumentSymbols(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 	// ("selectionRange must be contained in fullRange").
 	goneFile := strings.HasSuffix(fh.URI().Path(), ".gone")
 	for _, decl := range pgf.File.Decls {
-		if goneFile && pgf.Tok.PositionFor(decl.Pos(), true).Filename != fh.URI().Path() {
+		if goneFile && !protocol.SameGoneFile(pgf.Tok.PositionFor(decl.Pos(), true).Filename, fh.URI()) {
 			continue
 		}
 		switch decl := decl.(type) {

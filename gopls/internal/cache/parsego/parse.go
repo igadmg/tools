@@ -954,7 +954,7 @@ func setGoneMapper(mapper *protocol.Mapper, fset *token.FileSet, tok *token.File
 	toGone := make(map[uint32]uint32)
 	for line := 1; line <= tok.LineCount(); line++ {
 		pos := fset.PositionFor(tok.LineStart(line), true)
-		if pos.Filename != mapper.URI.Path() {
+		if !protocol.SameGoneFile(pos.Filename, mapper.URI) {
 			continue
 		}
 		// The first materialized line with a source line is the user's own

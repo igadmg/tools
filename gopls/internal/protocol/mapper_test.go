@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -458,9 +459,12 @@ func TestBytesOffset(t *testing.T) {
 // Column-1 to the client position, wrapping the character around (a symbol at
 // column 1 became column -1, which VS Code rejected).
 func TestGoneLineDirectiveWithoutColumn(t *testing.T) {
-	src := []byte("package p\n\n//line /gone/p/x.gone:10\nvar V int\n")
+	// gopls parses the materialized text under the .gone path, and the
+	// directive names that same file (an absolute path on every OS).
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	src := []byte(fmt.Sprintf("package p\n\n//line %s:10\nvar V int\n", gonePath))
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "x.go", src, 0)
+	f, err := parser.ParseFile(fset, gonePath, src, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +472,7 @@ func TestGoneLineDirectiveWithoutColumn(t *testing.T) {
 	if tf == nil {
 		t.Fatal("no token.File")
 	}
-	m := protocol.NewMapper(protocol.URIFromPath("/gone/p/x.gone"), src)
+	m := protocol.NewMapper(protocol.URIFromPath(gonePath), src)
 	m.SetGoneFile(tf)
 
 	spec := f.Decls[0].(*ast.GenDecl).Specs[0].(*ast.ValueSpec)

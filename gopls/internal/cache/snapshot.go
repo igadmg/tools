@@ -499,6 +499,9 @@ func (s *Snapshot) GoCommandInvocation(allowNetwork AllowNetwork, dir, verb stri
 // as [packages.Cfg]'s Overlay field.
 func (s *Snapshot) buildOverlays() map[string][]byte {
 	overlays := goneReplacementContents()
+	if overlays == nil { // no GONE_OVERLAY manifest, or it is unreadable
+		overlays = make(map[string][]byte)
+	}
 	for _, overlay := range s.Overlays() {
 		if overlay.saved {
 			continue
