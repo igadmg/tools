@@ -209,3 +209,53 @@ func TestGoneMapperConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestGoneGeneratedOrigin guards the outgoing mapping of generated code
+// whose directive records the entity it was generated for
+// (//line x.gone.gen.go:L:C): every position in the declaration, on any of
+// its lines, leads to that entity, which is where definition then goes.
+func TestGoneGeneratedOrigin(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	src := fmt.Sprintf(`package p
+
+//line %[1]s:3
+type Id struct{ X int }
+//line %[1]s.gen.go:3:6
+func (id Id) GetX() int {
+	return id.X
+}
+//line %[1]s.gen.go:9:2
+func (id Id) SetX(x int) {}
+//line %[1]s:4
+func F() {}
+`, gonePath)
+	m, _ := goneMaterialized(t, gonePath, src)
+
+	for s, want := range map[string]protocol.Position{
+		"GetX":        {Line: 2, Character: 5}, // the entity, .gone 3:6
+		"return id.X": {Line: 2, Character: 5}, // a later line of the same declaration
+		"SetX":        {Line: 8, Character: 1}, // the next generated declaration has its own
+		"F()":         {Line: 3, Character: 5}, // user code is unaffected
+	} {
+		pos, err := m.OffsetPosition(strings.Index(src, s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos != want {
+			t.Errorf("OffsetPosition(%q) = %d:%d, want %d:%d", s, pos.Line, pos.Character, want.Line, want.Character)
+		}
+	}
+
+	// The location definition reports for GetX: an empty range at the entity.
+	start := strings.Index(src, "GetX")
+	rng, err := m.OffsetRange(start, start+len("GetX"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.Position{Line: 2, Character: 5}); rng.Start != want || rng.End != want {
+		t.Errorf("OffsetRange(GetX) = %v, want empty at %v", rng, want)
+	}
+	if !m.GoneGenerated(start) {
+		t.Error("GoneGenerated(GetX) = false: callers that enumerate positions would pile it on the entity")
+	}
+}

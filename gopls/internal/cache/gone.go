@@ -258,7 +258,9 @@ func readMaterialized(uri protocol.DocumentURI, lookup func(string) (string, boo
 // "" for any other position.
 //
 // Generated declarations have no place in the .gone source: their
-// diagnostics are reported at its start. They still matter (a generated
+// diagnostics are reported at the entity they were generated for (at the
+// start of the source, for toolchains that did not record it). They still
+// matter (a generated
 // method may clash with a user's field, a generated body may not compile),
 // so they are kept, and the note names the declaration they belong to.
 func goneGeneratedNote(pgf *parsego.File, pos token.Pos) string {

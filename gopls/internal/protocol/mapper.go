@@ -108,6 +108,7 @@ type Mapper struct {
 	goneFile   *token.File       // parsed materialized file with //line directives
 	goneSource []byte            // the .gone text the client edits
 	goneGen    []bool            // per materialized line (0-based): generated code, see SetGoneFile
+	goneOrigin []Position        // per generated line: the .gone entity it was generated for
 
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
@@ -198,30 +199,68 @@ func (m *Mapper) SetGoneLines(goneToMat, matToGone map[uint32]uint32) {
 // //line directives directly.
 func (m *Mapper) SetGoneFile(tf *token.File) {
 	m.goneFile = tf
-	m.goneGen = nil
+	m.goneGen, m.goneOrigin = nil, nil
 	if tf == nil {
 		return
 	}
 	// A materialized line whose //line directive names another file (the
 	// <file>.gone.gen.go of generated declarations) has no counterpart in
 	// the .gone source. Decide it once per line, not once per position.
+	//
+	// The directive of a generated declaration carries the line and column
+	// of the entity it was generated for (//line x.gone.gen.go:L:C; older
+	// toolchains wrote :1). Every line of the declaration takes that origin,
+	// so its positions lead to the entity, not to lines below it.
+	m.initLines()
 	same := NewGoneFileMatcher(m.URI)
+	var origin Position
 	for line := 1; line <= tf.LineCount(); line++ {
-		name := tf.PositionFor(tf.LineStart(line), true).Filename
-		if name != "" && !same.Match(name) {
-			if m.goneGen == nil {
-				m.goneGen = make([]bool, tf.LineCount())
-			}
-			m.goneGen[line-1] = true
+		start := tf.PositionFor(tf.LineStart(line), true)
+		if start.Filename == "" || same.Match(start.Filename) {
+			continue
 		}
+		if m.goneGen == nil {
+			m.goneGen = make([]bool, tf.LineCount())
+			m.goneOrigin = make([]Position, tf.LineCount())
+		}
+		m.goneGen[line-1] = true
+		if m.afterLineDirective(line - 1) {
+			origin = Position{}
+			if start.Line > 0 {
+				origin.Line = uint32(start.Line - 1)
+			}
+			if start.Column > 0 {
+				origin.Character = uint32(start.Column - 1)
+			}
+		}
+		m.goneOrigin[line-1] = origin
 	}
+}
+
+// afterLineDirective reports whether the 0-based line of the content
+// follows a //line directive.
+func (m *Mapper) afterLineDirective(line int) bool {
+	if line < 1 || line >= len(m.lineStart) {
+		return false
+	}
+	return bytes.HasPrefix(m.Content[m.lineStart[line-1]:m.lineStart[line]], []byte("//line "))
+}
+
+// goneGeneratedOrigin returns the .gone position of the entity the
+// generated code on the 0-based materialized line was generated for.
+func (m *Mapper) goneGeneratedOrigin(line uint32) (Position, bool) {
+	if int(line) < len(m.goneGen) && m.goneGen[line] {
+		return m.goneOrigin[line], true
+	}
+	return Position{}, false
 }
 
 // GoneGenerated reports whether the byte offset of the materialized content
 // lies in code the GONE toolchain generated. Such code has no position in
-// the .gone source the client sees: OffsetPosition anchors it at the start
-// of the file, so callers that enumerate positions (semantic tokens, inlay
-// hints) should skip it rather than report it there.
+// the .gone source the client sees: OffsetPosition reports all of it at the
+// entity it was generated for, so callers that enumerate positions
+// (semantic tokens, inlay hints, references) should skip it rather than
+// pile it up there. Callers after one place (definition) may keep it.
 func (m *Mapper) GoneGenerated(offset int) bool {
 	if m.goneGen == nil || offset < 0 || offset > len(m.Content) {
 		return false
@@ -328,10 +367,10 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("end: %v", err)
 	}
-	// GONE: an end in generated code is anchored at the start of the .gone
-	// source. A range with one end there collapses onto its other end, in
-	// user code, rather than end before it starts or swallow the top of
-	// the file.
+	// GONE: an end in generated code is anchored at its entity, elsewhere
+	// in the .gone source. A range with one end there collapses onto its
+	// other end, in user code, rather than end before it starts or span
+	// unrelated lines.
 	if m.goneGen != nil {
 		switch startGen, endGen := m.GoneGenerated(start), m.GoneGenerated(end); {
 		case startGen && !endGen:
@@ -357,12 +396,13 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 	}
 	if m.goneFile != nil && int(pos.Line) < m.goneFile.LineCount() {
 		start := m.goneFile.PositionFor(m.goneFile.LineStart(int(pos.Line)+1), true)
-		if int(pos.Line) < len(m.goneGen) && m.goneGen[pos.Line] {
+		if origin, ok := m.goneGeneratedOrigin(pos.Line); ok {
 			// Generated code: the materializer names it <file>.gone.gen.go, a
 			// file the client does not have. Its lines are not lines of the
-			// .gone source, so anchor the position at the source's start
-			// rather than spread it over unrelated lines.
-			return Position{}, nil
+			// .gone source, so every position in it is reported at the
+			// entity it was generated for (the start of the source, for
+			// toolchains that did not record it).
+			return origin, nil
 		}
 		if start.Filename != "" && start.Line > 0 {
 			pos.Line = uint32(start.Line - 1)

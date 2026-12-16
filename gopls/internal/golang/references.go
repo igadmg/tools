@@ -623,7 +623,7 @@ func localReferences(pkg *cache.Package, targets set.Set[types.Object], correspo
 			}
 			if obj, ok := pkg.TypesInfo().Uses[id]; ok && matches(obj) {
 				// GONE: uses in generated code would all be reported at
-				// the start of the .gone source.
+				// the entity they were generated for.
 				if pgf.Mapper.GoneGeneratedPos(pgf.Tok, id.Pos()) {
 					continue
 				}

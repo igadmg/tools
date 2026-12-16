@@ -77,7 +77,7 @@ func InlayHint(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, pR
 			}
 		}
 		// GONE: declarations the toolchain generated have no place in the
-		// .gone source; their hints would all land on the start of the file.
+		// .gone source; their hints would all land on the entity they came from.
 		generated := func(cur inspector.Cursor) bool {
 			return pgf.Mapper.GoneGeneratedPos(pgf.Tok, cur.Node().Pos())
 		}

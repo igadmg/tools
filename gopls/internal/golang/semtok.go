@@ -327,7 +327,7 @@ func (tv *tokenVisitor) token(start token.Pos, length int, typ semtok.Type, modi
 		return
 	}
 	// GONE: generated code has no place in the .gone source the client
-	// colors; its positions would all land on the start of the file.
+	// colors; its positions would all land on the entity it came from.
 	if tv.pgf.Mapper.GoneGeneratedPos(tv.pgf.Tok, start) {
 		return
 	}

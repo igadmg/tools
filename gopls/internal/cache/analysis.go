@@ -988,8 +988,8 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 			}
 			// GONE: code the toolchain generated is not the user's to
 			// change: drop findings there, related positions there, and
-			// fixes that would edit it (their edits would land on the start
-			// of the .gone source).
+			// fixes that would edit it (their edits would land on the
+			// entity it was generated for, in the .gone source).
 			if goneGeneratedPos(apkg.pkg, d.Pos) {
 				return
 			}
