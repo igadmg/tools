@@ -107,6 +107,7 @@ type Mapper struct {
 	matToGone  map[uint32]uint32 // materialized line -> .gone line, 0-based
 	goneFile   *token.File       // parsed materialized file with //line directives
 	goneSource []byte            // the .gone text the client edits
+	goneGen    []bool            // per materialized line (0-based): generated code, see SetGoneFile
 
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
@@ -197,6 +198,45 @@ func (m *Mapper) SetGoneLines(goneToMat, matToGone map[uint32]uint32) {
 // //line directives directly.
 func (m *Mapper) SetGoneFile(tf *token.File) {
 	m.goneFile = tf
+	m.goneGen = nil
+	if tf == nil {
+		return
+	}
+	// A materialized line whose //line directive names another file (the
+	// <file>.gone.gen.go of generated declarations) has no counterpart in
+	// the .gone source. Decide it once per line, not once per position.
+	same := NewGoneFileMatcher(m.URI)
+	for line := 1; line <= tf.LineCount(); line++ {
+		name := tf.PositionFor(tf.LineStart(line), true).Filename
+		if name != "" && !same.Match(name) {
+			if m.goneGen == nil {
+				m.goneGen = make([]bool, tf.LineCount())
+			}
+			m.goneGen[line-1] = true
+		}
+	}
+}
+
+// GoneGenerated reports whether the byte offset of the materialized content
+// lies in code the GONE toolchain generated. Such code has no position in
+// the .gone source the client sees: OffsetPosition anchors it at the start
+// of the file, so callers that enumerate positions (semantic tokens, inlay
+// hints) should skip it rather than report it there.
+func (m *Mapper) GoneGenerated(offset int) bool {
+	if m.goneGen == nil || offset < 0 || offset > len(m.Content) {
+		return false
+	}
+	line, _, _ := m.line(offset)
+	return line < len(m.goneGen) && m.goneGen[line]
+}
+
+// GoneGeneratedPos is GoneGenerated for a token.Pos of tf.
+func (m *Mapper) GoneGeneratedPos(tf *token.File, pos token.Pos) bool {
+	if m.goneGen == nil || tf == nil || !pos.IsValid() {
+		return false
+	}
+	off, err := safetoken.Offset(tf, pos)
+	return err == nil && m.GoneGenerated(off)
 }
 
 // goneLine returns the materialized line of a .gone line, extrapolating past
@@ -288,9 +328,22 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("end: %v", err)
 	}
-	// GONE: a range that runs from user code into generated code has its
-	// end anchored at the start of the .gone source; keep it well-formed.
+	// GONE: an end in generated code is anchored at the start of the .gone
+	// source. A range with one end there collapses onto its other end, in
+	// user code, rather than end before it starts or swallow the top of
+	// the file.
+	if m.goneGen != nil {
+		switch startGen, endGen := m.GoneGenerated(start), m.GoneGenerated(end); {
+		case startGen && !endGen:
+			startPosition = endPosition
+		case endGen && !startGen:
+			endPosition = startPosition
+		}
+	}
 	if m.goneFile != nil && ComparePosition(endPosition, startPosition) < 0 {
+		// User code is materialized in source order, so this is a mapping
+		// error: record it, but give the client a range it accepts.
+		bug.Reportf("gone: offsets %d-%d of %s map to inverted range %v-%v", start, end, m.URI, startPosition, endPosition)
 		endPosition = startPosition
 	}
 	return Range{Start: startPosition, End: endPosition}, nil
@@ -304,8 +357,8 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 	}
 	if m.goneFile != nil && int(pos.Line) < m.goneFile.LineCount() {
 		start := m.goneFile.PositionFor(m.goneFile.LineStart(int(pos.Line)+1), true)
-		if start.Filename != "" && !SameGoneFile(start.Filename, m.URI) {
-			// Generated code: the materializer names it <file>.gen.go, a
+		if int(pos.Line) < len(m.goneGen) && m.goneGen[pos.Line] {
+			// Generated code: the materializer names it <file>.gone.gen.go, a
 			// file the client does not have. Its lines are not lines of the
 			// .gone source, so anchor the position at the source's start
 			// rather than spread it over unrelated lines.
@@ -561,15 +614,42 @@ func LocationTextDocumentPositionParams(loc Location) TextDocumentPositionParams
 // as the compiler saw it, so separators and, on Windows, the case of the
 // drive letter may differ from the client's URI.
 func SameGoneFile(name string, uri DocumentURI) bool {
+	return NewGoneFileMatcher(uri).Match(name)
+}
+
+// GoneFileMatcher is SameGoneFile for many names against one uri: the uri
+// is normalized once, and the last answer is kept, since the names of one
+// materialized file are only the source and its generated file.
+type GoneFileMatcher struct {
+	path, key        string
+	lastName         string
+	lastSame, cached bool
+}
+
+func NewGoneFileMatcher(uri DocumentURI) *GoneFileMatcher {
 	path := uri.Path()
-	if name == path {
+	return &GoneFileMatcher{path: path, key: goneFileKey(path)}
+}
+
+func (g *GoneFileMatcher) Match(name string) bool {
+	if name == g.path {
 		return true
 	}
-	a, b := filepath.ToSlash(filepath.Clean(name)), filepath.ToSlash(filepath.Clean(path))
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
+	if g.cached && name == g.lastName {
+		return g.lastSame
 	}
-	return a == b
+	g.lastName, g.lastSame, g.cached = name, goneFileKey(name) == g.key, true
+	return g.lastSame
+}
+
+// goneFileKey normalizes a file name for comparison: separators, and on
+// Windows the case.
+func goneFileKey(name string) string {
+	key := filepath.ToSlash(filepath.Clean(name))
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
 }
 
 func isGoneIdent(b byte) bool {
@@ -615,6 +695,7 @@ func (m *Mapper) goneTokenOffset(p Position, src []byte, tf *token.File) (int, b
 	token := string(src[identStart:identEnd])
 	delta := col - identStart
 
+	same := NewGoneFileMatcher(m.URI)
 	best, bestDistance := -1, int(^uint(0)>>1)
 	for off := 0; off+len(token) <= len(m.Content); {
 		j := bytes.Index(m.Content[off:], []byte(token))
@@ -637,7 +718,7 @@ func (m *Mapper) goneTokenOffset(p Position, src []byte, tf *token.File) (int, b
 			pos := tf.Pos(off)
 			// Generated code (<file>.gen.go) numbers its own lines; a hit
 			// there is never what the client points at.
-			if srcPos := tf.PositionFor(pos, true); pos.IsValid() && SameGoneFile(srcPos.Filename, m.URI) {
+			if srcPos := tf.PositionFor(pos, true); pos.IsValid() && same.Match(srcPos.Filename) {
 				distance := srcPos.Line - (line + 1)
 				if distance < 0 {
 					distance = -distance

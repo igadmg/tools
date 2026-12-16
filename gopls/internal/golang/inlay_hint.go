@@ -71,8 +71,24 @@ func InlayHint(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, pR
 	var hints []protocol.InlayHint
 	if curSubrange, ok := pgf.Cursor().FindByPos(start, end); ok {
 		add := func(hint protocol.InlayHint) { hints = append(hints, hint) }
-		for _, fn := range enabledHints {
-			fn(info, pgf, qual, curSubrange, add)
+		run := func(cur inspector.Cursor) {
+			for _, fn := range enabledHints {
+				fn(info, pgf, qual, cur, add)
+			}
+		}
+		// GONE: declarations the toolchain generated have no place in the
+		// .gone source; their hints would all land on the start of the file.
+		generated := func(cur inspector.Cursor) bool {
+			return pgf.Mapper.GoneGeneratedPos(pgf.Tok, cur.Node().Pos())
+		}
+		if _, isFile := curSubrange.Node().(*ast.File); isFile && pgf.Mapper.IsGone() {
+			for cur := range curSubrange.Children() {
+				if !generated(cur) {
+					run(cur)
+				}
+			}
+		} else if !generated(curSubrange) {
+			run(curSubrange)
 		}
 	}
 	return hints, nil

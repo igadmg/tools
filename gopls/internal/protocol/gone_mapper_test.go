@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -71,13 +72,69 @@ func (Id) GetX() int {
 		}
 	}
 
-	// A range from user code into generated code must stay well-formed.
+	// Callers that enumerate positions skip generated code by asking.
+	for s, want := range map[string]bool{"F()": false, "GetX": true, "return 0": true, "package": false} {
+		if got := m.GoneGenerated(strings.Index(src, s)); got != want {
+			t.Errorf("GoneGenerated(%q) = %v, want %v", s, got, want)
+		}
+	}
+
+	// A range with one end in generated code collapses onto its user end,
+	// whichever end that is: it neither ends before it starts nor runs
+	// from the top of the file.
+	fPos := protocol.Position{Line: 2, Character: 5}
 	rng, err := m.OffsetRange(strings.Index(src, "F()"), strings.Index(src, "return 0"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if protocol.ComparePosition(rng.End, rng.Start) < 0 {
-		t.Errorf("OffsetRange(F..return) = %v, end before start", rng)
+	if rng.Start != fPos || rng.End != fPos {
+		t.Errorf("OffsetRange(F..return) = %v, want empty at %v", rng, fPos)
+	}
+
+	// The reverse: generated code that precedes user code.
+	src2 := fmt.Sprintf(`package p
+
+//line %[1]s.gen.go:1
+func (Id) GetX() int { return 0 }
+//line %[1]s:3
+func F() {}
+`, gonePath)
+	m2, _ := goneMaterialized(t, gonePath, src2)
+	rng, err = m2.OffsetRange(strings.Index(src2, "GetX"), strings.Index(src2, "F()"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rng.Start != fPos || rng.End != fPos {
+		t.Errorf("OffsetRange(GetX..F) = %v, want empty at %v", rng, fPos)
+	}
+}
+
+// TestSameGoneFile guards the comparison of //line file names with the
+// client's URI: the toolchain writes the name as the compiler saw it.
+func TestSameGoneFile(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	uri := protocol.URIFromPath(gonePath)
+	same := []string{gonePath, filepath.ToSlash(gonePath), filepath.Join(filepath.Dir(gonePath), ".", "x.gone")}
+	if runtime.GOOS == "windows" {
+		same = append(same, strings.ToUpper(gonePath), strings.ToLower(filepath.ToSlash(gonePath)))
+	}
+	for _, name := range same {
+		if !protocol.SameGoneFile(name, uri) {
+			t.Errorf("SameGoneFile(%q, %s) = false, want true", name, uri)
+		}
+	}
+	for _, name := range []string{"", gonePath + ".gen.go", filepath.Join(filepath.Dir(gonePath), "y.gone")} {
+		if protocol.SameGoneFile(name, uri) {
+			t.Errorf("SameGoneFile(%q, %s) = true, want false", name, uri)
+		}
+	}
+	// The matcher caches its last answer; alternating names must not
+	// confuse it.
+	mt := protocol.NewGoneFileMatcher(uri)
+	for range 3 {
+		if !mt.Match(filepath.ToSlash(gonePath)) || mt.Match(gonePath+".gen.go") {
+			t.Fatal("GoneFileMatcher: wrong answer for alternating names")
+		}
 	}
 }
 

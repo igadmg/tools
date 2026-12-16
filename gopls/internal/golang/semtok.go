@@ -326,11 +326,19 @@ func (tv *tokenVisitor) token(start token.Pos, length int, typ semtok.Type, modi
 	if start >= tv.end || end <= tv.start {
 		return
 	}
+	// GONE: generated code has no place in the .gone source the client
+	// colors; its positions would all land on the start of the file.
+	if tv.pgf.Mapper.GoneGeneratedPos(tv.pgf.Tok, start) {
+		return
+	}
 	// want a line and column from start (in LSP coordinates). Ignore line directives.
 	rng, err := tv.pgf.PosRange(start, end)
 	if err != nil {
 		event.Error(tv.ctx, "failed to convert to range", err)
 		return
+	}
+	if rng.Start == rng.End {
+		return // a mapped (.gone) range may be empty; vscode doesn't like 0-length Tokens
 	}
 	if rng.End.Line != rng.Start.Line {
 		// this happens if users are typing at the end of the file, but report nothing
