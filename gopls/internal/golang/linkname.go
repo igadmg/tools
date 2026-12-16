@@ -62,6 +62,12 @@ func parseLinkname(m *protocol.Mapper, rng protocol.Range) (pkgPath, name string
 	if err != nil {
 		return "", "", 0
 	}
+	// GONE: a .gone mapper may place the start of the next line before
+	// this one (a blank .gone line has no counterpart in the materialized
+	// text); there is no directive to read then.
+	if lineEnd < lineStart {
+		return "", "", 0
+	}
 
 	directive := string(m.Content[lineStart:lineEnd])
 	// (Assumes no leading spaces.)

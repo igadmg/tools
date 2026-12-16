@@ -20,6 +20,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -953,19 +954,62 @@ func setGoneMapper(mapper *protocol.Mapper, fset *token.FileSet, tok *token.File
 	toMat := make(map[uint32]uint32)
 	toGone := make(map[uint32]uint32)
 	same := protocol.NewGoneFileMatcher(mapper.URI)
-	for line := 1; line <= tok.LineCount(); line++ {
+
+	// The .gone line of every materialized line, and whether a //line
+	// directive of this file sits right above it (a declaration start).
+	type matLine struct {
+		gone      int // 1-based; 0 if the line is not of this file
+		directive bool
+	}
+	n := tok.LineCount()
+	lines := make([]matLine, n)
+	content := mapper.Content
+	prevStart := -1
+	for line := 1; line <= n; line++ {
+		start := tok.Offset(tok.LineStart(line))
 		pos := fset.PositionFor(tok.LineStart(line), true)
-		if !same.Match(pos.Filename) {
+		if same.Match(pos.Filename) {
+			lines[line-1].gone = pos.Line
+			lines[line-1].directive = prevStart >= 0 && start <= len(content) &&
+				bytes.HasPrefix(content[prevStart:start], []byte("//line "))
+		}
+		prevStart = start
+	}
+
+	// A declaration printed on more lines than its source (a one-line .gone
+	// function becomes three) numbers its last lines on into the source
+	// lines of the declarations after it. Those lines must not claim them:
+	// a blank .gone line then mapped into the next declaration's body, and
+	// line starts stopped increasing. A line below a directive claims no
+	// source line at or past the next declaration's, unless that one is
+	// placed out of order, before its own.
+	nextDecl := make([]int, n) // .gone line of the next declaration start below
+	next := math.MaxInt
+	for i := n - 1; i >= 0; i-- {
+		nextDecl[i] = next
+		if lines[i].directive {
+			next = lines[i].gone
+		}
+	}
+	declGone := 0 // .gone line of the declaration the line is in
+	for i, l := range lines {
+		if l.gone == 0 {
+			continue
+		}
+		if l.directive {
+			declGone = l.gone
+		} else if l.gone >= nextDecl[i] && nextDecl[i] > declGone {
+			toGone[uint32(i)] = uint32(l.gone - 1)
 			continue
 		}
 		// The first materialized line with a source line is the user's own
 		// declaration; later ones are generated code that inherited the
 		// position and only skew the mapping.
-		if _, ok := toMat[uint32(pos.Line-1)]; !ok {
-			toMat[uint32(pos.Line-1)] = uint32(line - 1)
+		if _, ok := toMat[uint32(l.gone-1)]; !ok {
+			toMat[uint32(l.gone-1)] = uint32(i)
 		}
-		if _, ok := toGone[uint32(line-1)]; !ok {
-			toGone[uint32(line-1)] = uint32(pos.Line - 1)
+		if _, ok := toGone[uint32(i)]; !ok {
+			toGone[uint32(i)] = uint32(l.gone - 1)
 		}
 	}
 	if len(toMat) > 0 {

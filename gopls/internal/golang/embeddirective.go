@@ -81,6 +81,11 @@ func parseEmbedDirective(m *protocol.Mapper, rng protocol.Range) (string, protoc
 	if err != nil {
 		return "", protocol.Range{}
 	}
+	// GONE: a .gone mapper does not promise increasing line starts (see
+	// parseLinkname); there is no directive to read then.
+	if lineEnd < lineStart {
+		return "", protocol.Range{}
+	}
 
 	text := string(m.Content[lineStart:lineEnd])
 	if !strings.HasPrefix(text, "//go:embed") {
