@@ -986,6 +986,25 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 				bug.Reportf("invalid SuggestedFixes: %v", err)
 				d.SuggestedFixes = nil
 			}
+			// GONE: code the toolchain generated is not the user's to
+			// change: drop findings there, related positions there, and
+			// fixes that would edit it (their edits would land on the start
+			// of the .gone source).
+			if goneGeneratedPos(apkg.pkg, d.Pos) {
+				return
+			}
+			d.Related = slices.DeleteFunc(slices.Clone(d.Related), func(r analysis.RelatedInformation) bool {
+				return goneGeneratedPos(apkg.pkg, r.Pos)
+			})
+			d.SuggestedFixes = slices.DeleteFunc(slices.Clone(d.SuggestedFixes), func(fix analysis.SuggestedFix) bool {
+				return slices.ContainsFunc(fix.TextEdits, func(e analysis.TextEdit) bool {
+					last := e.End // exclusive: its last byte decides
+					if last > e.Pos {
+						last--
+					}
+					return goneGeneratedPos(apkg.pkg, e.Pos) || goneGeneratedPos(apkg.pkg, last)
+				})
+			})
 			diagnostic, err := toGobDiagnostic(apkg.pkg, analyzer, d)
 			if err != nil {
 				// Don't bug.Report here: these errors all originate in

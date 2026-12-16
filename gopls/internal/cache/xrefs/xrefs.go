@@ -57,7 +57,9 @@ func NewIndex(enc *objectpath.Encoder, pkg *types.Package, info *types.Info, fil
 				// Report a reference for each identifier that
 				// uses a symbol exported from another package.
 				// (The built-in error.Error method has no package.)
-				if n.IsExported() {
+				// GONE: uses in code the toolchain generated have no
+				// place in the .gone source (see Mapper.GoneGenerated).
+				if n.IsExported() && !pgf.Mapper.GoneGeneratedPos(pgf.Tok, n.Pos()) {
 					if obj, ok := info.Uses[n]; ok &&
 						obj.Pkg() != nil &&
 						obj.Pkg() != pkg {

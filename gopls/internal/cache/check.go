@@ -2108,6 +2108,10 @@ func typeErrorsToDiagnostics(pkg *syntaxPackage, inputs *typeCheckInputs, errs [
 					msg += fmt.Sprintf(" (this error: %v)", e.Msg)
 				}
 			}
+			// GONE: an error in generated code is reported at the start of
+			// the .gone source; say which declaration it is in.
+			genNote := goneGeneratedNote(pgf, start)
+			msg += genNote
 			diag := &Diagnostic{
 				URI:      pgf.URI,
 				Range:    rng,
@@ -2143,7 +2147,7 @@ func typeErrorsToDiagnostics(pkg *syntaxPackage, inputs *typeCheckInputs, errs [
 				primary := diags[0]
 				primary.Related = append(primary.Related, protocol.DiagnosticRelatedInformation{
 					Location: diag.URI.Location(diag.Range),
-					Message:  related[i].Msg, // use the unmodified secondary error for related errors.
+					Message:  related[i].Msg + genNote, // use the unmodified secondary error for related errors.
 				})
 				diag.Related = []protocol.DiagnosticRelatedInformation{{
 					Location: primary.URI.Location(primary.Range),

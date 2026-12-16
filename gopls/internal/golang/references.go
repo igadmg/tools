@@ -427,6 +427,11 @@ func ordinaryReferences(ctx context.Context, snapshot *cache.Snapshot, uri proto
 			// Report the locations of the declaration(s).
 			// TODO(adonovan): what about for corresponding methods? Add tests.
 			for _, o := range objects {
+				// GONE: a declaration the toolchain generated has no place
+				// in the .gone source; its uses in user code still count.
+				if pgf.Mapper.GoneGeneratedPos(pgf.Tok, o.cur.Node().Pos()) {
+					continue
+				}
 				report(mustLocation(pgf, o.cur.Node()), true)
 			}
 
@@ -617,6 +622,11 @@ func localReferences(pkg *cache.Package, targets set.Set[types.Object], correspo
 				continue
 			}
 			if obj, ok := pkg.TypesInfo().Uses[id]; ok && matches(obj) {
+				// GONE: uses in generated code would all be reported at
+				// the start of the .gone source.
+				if pgf.Mapper.GoneGeneratedPos(pgf.Tok, id.Pos()) {
+					continue
+				}
 				report(mustLocation(pgf, id), false)
 			}
 		}

@@ -27,6 +27,7 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol/command"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/util/bug"
+	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/internal/typesinternal"
 )
 
@@ -116,12 +117,16 @@ func parseErrorDiagnostics(pkg *syntaxPackage, errList scanner.ErrorList) ([]*Di
 	if err != nil {
 		return nil, err
 	}
+	msg := e.Msg
+	if pos, err := safetoken.Pos(pgf.Tok, e.Pos.Offset); err == nil {
+		msg += goneGeneratedNote(pgf, pos) // GONE: see typeErrorsToDiagnostics
+	}
 	return []*Diagnostic{{
 		URI:      pgf.URI,
 		Range:    rng,
 		Severity: protocol.SeverityError,
 		Source:   ParseError,
-		Message:  e.Msg,
+		Message:  msg,
 	}}, nil
 }
 

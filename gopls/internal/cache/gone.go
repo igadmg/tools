@@ -25,7 +25,10 @@
 package cache
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,8 +36,10 @@ import (
 	"time"
 
 	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/safetoken"
 )
 
 // goneOverlayFile is the driver's overlay manifest.
@@ -246,4 +251,57 @@ func readMaterialized(uri protocol.DocumentURI, lookup func(string) (string, boo
 		modTime: modTime,
 		hash:    file.HashOf(content),
 	}, true
+}
+
+// goneGeneratedNote returns, for a position of pgf in code the GONE
+// toolchain generated, a note to append to a diagnostic message there, and
+// "" for any other position.
+//
+// Generated declarations have no place in the .gone source: their
+// diagnostics are reported at its start. They still matter (a generated
+// method may clash with a user's field, a generated body may not compile),
+// so they are kept, and the note names the declaration they belong to.
+func goneGeneratedNote(pgf *parsego.File, pos token.Pos) string {
+	if !pgf.Mapper.GoneGeneratedPos(pgf.Tok, pos) {
+		return ""
+	}
+	header := ""
+	for _, decl := range pgf.File.Decls {
+		if decl.Pos() <= pos && pos <= decl.End() {
+			if start, err := safetoken.Offset(pgf.Tok, decl.Pos()); err == nil && start <= len(pgf.Src) {
+				line := pgf.Src[start:]
+				if i := bytes.IndexByte(line, '\n'); i >= 0 {
+					line = line[:i]
+				}
+				header = string(bytes.TrimSpace(bytes.TrimSuffix(line, []byte("{"))))
+			}
+			break
+		}
+	}
+	const maxHeader = 80
+	if len(header) > maxHeader {
+		header = header[:maxHeader] + "..."
+	}
+	if header == "" {
+		return " (in generated code)"
+	}
+	return fmt.Sprintf(" (in generated code: %s)", header)
+}
+
+// goneGeneratedPos reports whether pos, a position of pkg's file set, lies in
+// code the GONE toolchain generated for one of pkg's .gone sources.
+func goneGeneratedPos(pkg *Package, pos token.Pos) bool {
+	tf := pkg.FileSet().File(pos)
+	if tf == nil {
+		return false
+	}
+	for _, pgf := range pkg.CompiledGoFiles() {
+		// The analyzer may have re-parsed the file: match by name, and
+		// carry the offset over.
+		if pgf.Tok == tf || pgf.Tok.Name() == tf.Name() {
+			p, err := safetoken.Pos(pgf.Tok, int(pos)-tf.Base())
+			return err == nil && pgf.Mapper.GoneGeneratedPos(pgf.Tok, p)
+		}
+	}
+	return false
 }
