@@ -109,6 +109,112 @@ func F() {}
 	}
 }
 
+// TestGonePositionInsideDeclaration guards the outgoing mapping inside a
+// multi-line declaration. The printer drops blank lines and comments, so
+// line arithmetic from the //line directive lands above the field that was
+// asked for. The identifier the offset lies in finds the field itself.
+func TestGonePositionInsideDeclaration(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	gone := "package p\n\n" +
+		"type System struct {\n" +
+		"\tMeta int\n\n" +
+		"\tcfg int\n" +
+		"\tEntity int\n\n" +
+		"\tOther int\n" +
+		"}\n\n" +
+		"func (s *System) Use() {\n" +
+		"\t_ = s.Entity\n" +
+		"}\n"
+	mat := fmt.Sprintf(`package p
+
+//line %[1]s:3
+type System struct {
+	Meta int
+	cfg int
+	Entity int
+	Other int
+}
+//line %[1]s:12
+func (s *System) Use() {
+	_ = s.Entity
+}
+`, gonePath)
+	m, _ := goneMaterialized(t, gonePath, mat)
+	m.SetGoneSource([]byte(gone))
+
+	for _, tc := range []struct {
+		name string
+		off  int
+		want protocol.Position
+	}{
+		{"System", strings.Index(mat, "System struct"), protocol.Position{Line: 2, Character: 5}},           // .gone 3:6, declaration line
+		{"Entity", strings.Index(mat, "Entity int"), protocol.Position{Line: 6, Character: 1}},              // .gone 7:2
+		{"Other", strings.Index(mat, "Other int"), protocol.Position{Line: 8, Character: 1}},                // .gone 9:2
+		{"s.Entity", strings.Index(mat, "s.Entity") + len("s."), protocol.Position{Line: 12, Character: 7}}, // .gone 13:8
+	} {
+		pos, err := m.OffsetPosition(tc.off)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos != tc.want {
+			t.Errorf("OffsetPosition(%s) = %d:%d, want %d:%d", tc.name, pos.Line, pos.Character, tc.want.Line, tc.want.Character)
+		}
+	}
+
+	// Definition returns the range of the field name: its end is the offset
+	// just after the identifier.
+	start := strings.Index(mat, "Entity int")
+	rng, err := m.OffsetRange(start, start+len("Entity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := protocol.Range{
+		Start: protocol.Position{Line: 6, Character: 1},
+		End:   protocol.Position{Line: 6, Character: 7},
+	}
+	if rng != want {
+		t.Errorf("OffsetRange(Entity) = %v, want %v", rng, want)
+	}
+}
+
+// TestGonePositionStaysInDeclaration guards the choice between equally
+// printed fields of different structs. The line arithmetic guess lands
+// nearer the first struct; the identifier belongs to the declaration
+// between its //line directive and the next one.
+func TestGonePositionStaysInDeclaration(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	gone := "package p\n\n" +
+		"type A struct {\n" +
+		"\tValue int\n" +
+		"}\n\n" +
+		"type B struct {\n" +
+		strings.Repeat("\n", 10) +
+		"\tValue int\n" +
+		"}\n"
+	mat := fmt.Sprintf(`package p
+
+//line %[1]s:3
+type A struct {
+	Value int
+}
+//line %[1]s:7
+type B struct {
+	Value int
+}
+`, gonePath)
+	m, _ := goneMaterialized(t, gonePath, mat)
+	m.SetGoneSource([]byte(gone))
+
+	pos, err := m.OffsetPosition(strings.LastIndex(mat, "Value int"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := protocol.Position{Line: 17, Character: 1} // .gone 18:2, B's field
+	if pos != want {
+		t.Errorf("OffsetPosition(B.Value) = %d:%d, want %d:%d", pos.Line, pos.Character, want.Line, want.Character)
+	}
+}
+
 // TestSameGoneFile guards the comparison of //line file names with the
 // client's URI: the toolchain writes the name as the compiler saw it.
 func TestSameGoneFile(t *testing.T) {

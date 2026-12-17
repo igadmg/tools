@@ -60,7 +60,9 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/scanner"
 	"go/token"
+	"math"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -103,12 +105,15 @@ type Mapper struct {
 
 	// GONE: the content is materialized Go, while the client's positions are
 	// in the .gone source. These maps translate lines between the two.
-	goneToMat  map[uint32]uint32 // .gone line -> materialized line, 0-based
-	matToGone  map[uint32]uint32 // materialized line -> .gone line, 0-based
-	goneFile   *token.File       // parsed materialized file with //line directives
-	goneSource []byte            // the .gone text the client edits
-	goneGen    []bool            // per materialized line (0-based): generated code, see SetGoneFile
-	goneOrigin []Position        // per generated line: the .gone entity it was generated for
+	goneToMat    map[uint32]uint32 // .gone line -> materialized line, 0-based
+	matToGone    map[uint32]uint32 // materialized line -> .gone line, 0-based
+	goneFile     *token.File       // parsed materialized file with //line directives
+	goneSource   []byte            // the .gone text the client edits
+	goneGen      []bool            // per materialized line (0-based): generated code, see SetGoneFile
+	goneOrigin   []Position        // per generated line: the .gone entity it was generated for
+	goneIndexMu  sync.Mutex
+	goneIndex    *goneSourceIndex // identifier index of goneSource, for outgoing positions
+	goneIndexSrc []byte           // the source goneIndex was built from
 
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
@@ -147,7 +152,12 @@ func SetGoneSource(uri DocumentURI, content []byte) {
 	}
 }
 
-func (m *Mapper) SetGoneSource(content []byte) { m.goneSource = content }
+func (m *Mapper) SetGoneSource(content []byte) {
+	m.goneSource = content
+	m.goneIndexMu.Lock()
+	m.goneIndex, m.goneIndexSrc = nil, nil
+	m.goneIndexMu.Unlock()
+}
 
 // NewMapper creates a new mapper for the given URI and content.
 func NewMapper(uri DocumentURI, content []byte) *Mapper {
@@ -405,12 +415,25 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 			return origin, nil
 		}
 		if start.Filename != "" && start.Line > 0 {
-			pos.Line = uint32(start.Line - 1)
+			want := Position{Line: uint32(start.Line - 1), Character: pos.Character}
 			// A //line directive without a column reports Column 0; only a
 			// directive with one shifts the position inside the line.
 			if start.Column > 0 {
-				pos.Character += uint32(start.Column - 1)
+				want.Character += uint32(start.Column - 1)
 			}
+			// The directive only places the start of the declaration. Its
+			// printed text drops blank lines and comments and may be laid out
+			// differently, so the line arithmetic can land above a field or
+			// a struct (by as many lines as the printer dropped). The
+			// identifier around the offset is the same in both texts: look it
+			// up in the .gone source, preferring the candidate in the
+			// declaration and on the line it was printed from.
+			if src, _ := m.goneSourceData(); src != nil {
+				if got, ok := m.goneSourcePosition(offset, int(pos.Line), want, src); ok {
+					return got, nil
+				}
+			}
+			pos = want
 		}
 	} else if m.matToGone != nil {
 		if line, ok := m.matToGone[pos.Line]; ok {
@@ -505,19 +528,7 @@ func (m *Mapper) PositionOffset(p Position) (int, error) {
 	// client opens the .gone source (the source and the parsed file are
 	// registered later). Look them up on demand rather than trusting only what
 	// existed at creation time.
-	src, tf := m.goneSource, m.goneFile
-	if src == nil || tf == nil {
-		goneMapsMu.Lock()
-		if src == nil {
-			src = goneSources[m.URI]
-		}
-		if tf == nil {
-			if info, ok := goneMaps[m.URI]; ok {
-				tf = info.tf
-			}
-		}
-		goneMapsMu.Unlock()
-	}
+	src, tf := m.goneSourceData()
 	if src != nil && tf != nil {
 		if off, ok := m.goneTokenOffset(p, src, tf); ok {
 			return off, nil
@@ -690,6 +701,245 @@ func goneFileKey(name string) string {
 		key = strings.ToLower(key)
 	}
 	return key
+}
+
+// goneSourceData returns the client's .gone source and the parsed
+// materialized file. A mapper is created when its file is parsed, which may
+// happen before the client opens the source: look both up in the registry
+// when the mapper does not have them yet.
+func (m *Mapper) goneSourceData() ([]byte, *token.File) {
+	src, tf := m.goneSource, m.goneFile
+	if src == nil || tf == nil {
+		goneMapsMu.Lock()
+		if src == nil {
+			src = goneSources[m.URI]
+		}
+		if tf == nil {
+			if info, ok := goneMaps[m.URI]; ok {
+				tf = info.tf
+			}
+		}
+		goneMapsMu.Unlock()
+	}
+	return src, tf
+}
+
+// goneSourceIndex is the identifier index of a .gone source: the start of
+// every line and the byte offsets of its IDENT tokens. It lets an outgoing
+// position find the .gone identifier the printed Go text came from. The
+// //line directive only places the start of the declaration; the printer
+// drops blank lines and comments inside it and may lay it out differently,
+// so its line number can land on another field or statement.
+type goneSourceIndex struct {
+	lines  []int // byte offset of the start of each line, 0-based
+	idents map[string][]int
+}
+
+func newGoneSourceIndex(src []byte) *goneSourceIndex {
+	x := &goneSourceIndex{lines: []int{0}, idents: make(map[string][]int)}
+	for i, b := range src {
+		if b == '\n' {
+			x.lines = append(x.lines, i+1)
+		}
+	}
+	fset := token.NewFileSet()
+	f := fset.AddFile("", -1, len(src))
+	var s scanner.Scanner
+	s.Init(f, src, func(token.Position, string) {}, 0)
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.IDENT {
+			x.idents[lit] = append(x.idents[lit], f.Offset(pos))
+		}
+	}
+	return x
+}
+
+// lineAt returns the 0-based line of the source offset.
+func (x *goneSourceIndex) lineAt(offset int) int {
+	return sort.Search(len(x.lines), func(i int) bool { return offset < x.lines[i] }) - 1
+}
+
+func (x *goneSourceIndex) lineText(src []byte, line int) []byte {
+	start := x.lines[line]
+	end := len(src)
+	if line+1 < len(x.lines) {
+		end = x.lines[line+1]
+	}
+	return src[start:end]
+}
+
+// goneIndexFor returns the identifier index of src, building it once per
+// source text.
+func (m *Mapper) goneIndexFor(src []byte) *goneSourceIndex {
+	m.goneIndexMu.Lock()
+	defer m.goneIndexMu.Unlock()
+	same := len(m.goneIndexSrc) == len(src) &&
+		(len(src) == 0 || &m.goneIndexSrc[0] == &src[0])
+	if m.goneIndex == nil || !same {
+		m.goneIndex = newGoneSourceIndex(src)
+		m.goneIndexSrc = src
+	}
+	return m.goneIndex
+}
+
+// normalizeGoneLine collapses runs of white space, so that the syntax
+// printer's alignment of a field differs no more from the source.
+func normalizeGoneLine(line []byte) string {
+	return strings.Join(strings.Fields(string(line)), " ")
+}
+
+// goneLineMatches reports whether the printed line is the source line
+// (possibly with a comment its printer dropped).
+func goneLineMatches(srcLine, matLine string) bool {
+	return srcLine == matLine || matLine != "" && strings.HasPrefix(srcLine, matLine+" ")
+}
+
+// goneSourcePosition maps the identifier at (or ending at) offset of the
+// materialized text to the same identifier in the client's .gone source.
+// want is the position line arithmetic guessed, used to choose between
+// repeated names in the declaration. matLine is the 0-based line of offset
+// in the materialized text.
+func (m *Mapper) goneSourcePosition(offset, matLine int, want Position, src []byte) (Position, bool) {
+	start := offset
+	if start < len(m.Content) && isGoneIdent(m.Content[start]) {
+		for start > 0 && isGoneIdent(m.Content[start-1]) {
+			start--
+		}
+	} else {
+		for start > 0 && isGoneIdent(m.Content[start-1]) {
+			start--
+		}
+		if start == offset {
+			return Position{}, false // not an identifier
+		}
+	}
+	end := start
+	for end < len(m.Content) && isGoneIdent(m.Content[end]) {
+		end++
+	}
+	if end == start {
+		return Position{}, false
+	}
+	delta := offset - start
+
+	idx := m.goneIndexFor(src)
+	cands := idx.idents[string(m.Content[start:end])]
+	if len(cands) == 0 {
+		return Position{}, false
+	}
+
+	// The identifier normally lies in the declaration the //line directive
+	// above it names, not in another declaration that happens to use the
+	// same name.
+	lo, hi := m.goneDeclarationBounds(matLine)
+	inWindow := func(line int) bool { // 1-based
+		return lo == 0 || line >= lo && line < hi
+	}
+	anyInWindow := false
+	for _, cand := range cands {
+		if inWindow(idx.lineAt(cand) + 1) {
+			anyInWindow = true
+			break
+		}
+	}
+
+	// Compare the surrounding line with the materialized one: for a field or
+	// a struct it is the same text after white space is normalized.
+	m.initLines()
+	matStart := m.lineStart[matLine]
+	matEnd := len(m.Content)
+	if matLine+1 < len(m.lineStart) {
+		matEnd = m.lineStart[matLine+1]
+	}
+	matNorm := normalizeGoneLine(m.Content[matStart:matEnd])
+
+	best, bestMatch := -1, false
+	bestDist, bestCol := 0, 0
+	for _, cand := range cands {
+		li := idx.lineAt(cand)
+		if li < 0 || li >= len(idx.lines) || anyInWindow && !inWindow(li+1) {
+			continue
+		}
+		match := goneLineMatches(normalizeGoneLine(idx.lineText(src, li)), matNorm)
+		dist := li + 1 - (int(want.Line) + 1)
+		if dist < 0 {
+			dist = -dist
+		}
+		col := UTF16Len(src[idx.lines[li]:cand])
+		colDist := col - int(want.Character)
+		if colDist < 0 {
+			colDist = -colDist
+		}
+		if best < 0 || match && !bestMatch ||
+			match == bestMatch && (dist < bestDist || dist == bestDist && colDist < bestCol) {
+			best, bestMatch, bestDist, bestCol = cand, match, dist, colDist
+		}
+	}
+	if best < 0 {
+		return Position{}, false
+	}
+	target := best + delta
+	line := idx.lineAt(target)
+	if line < 0 {
+		return Position{}, false
+	}
+	return Position{
+		Line:      uint32(line),
+		Character: uint32(UTF16Len(src[idx.lines[line]:target])),
+	}, true
+}
+
+// goneDeclarationBounds returns the .gone lines [lo, hi) (1-based) of the
+// top-level declaration that contains the 0-based materialized line. A
+// //line directive names the declaration's first line; the next directive
+// that names the same .gone file starts the next declaration. It returns
+// 0, 0 when no such bounds are found.
+func (m *Mapper) goneDeclarationBounds(matLine int) (int, int) {
+	if m.goneFile == nil {
+		return 0, 0
+	}
+	m.initLines()
+	same := NewGoneFileMatcher(m.URI)
+	lineCount := m.goneFile.LineCount()
+	directive := func(i int) (int, bool) {
+		if i < 0 || i+1 >= len(m.lineStart) {
+			return 0, false
+		}
+		if !bytes.HasPrefix(m.Content[m.lineStart[i]:m.lineStart[i+1]], []byte("//line ")) {
+			return 0, false
+		}
+		// The directive positions the line after it, which is 1-based i+2.
+		if i+2 > lineCount {
+			return 0, false
+		}
+		p := m.goneFile.PositionFor(m.goneFile.LineStart(i+2), true)
+		if p.Filename == "" || !same.Match(p.Filename) {
+			return 0, false
+		}
+		return p.Line, true
+	}
+	lo := 0
+	for i := matLine - 1; i >= 0; i-- {
+		if line, ok := directive(i); ok {
+			lo = line
+			break
+		}
+	}
+	if lo == 0 {
+		return 0, 0
+	}
+	hi := math.MaxInt
+	for i := matLine + 1; i < len(m.lineStart); i++ {
+		if line, ok := directive(i); ok {
+			hi = line
+			break
+		}
+	}
+	return lo, hi
 }
 
 func isGoneIdent(b byte) bool {
