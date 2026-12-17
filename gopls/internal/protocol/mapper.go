@@ -63,6 +63,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -114,6 +115,7 @@ type Mapper struct {
 	goneIndexMu  sync.Mutex
 	goneIndex    *goneSourceIndex // identifier index of goneSource, for outgoing positions
 	goneIndexSrc []byte           // the source goneIndex was built from
+	goneInitOnce sync.Once        // initializes the mapping from //line directives
 
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
@@ -404,6 +406,7 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 	if err != nil {
 		return pos, err
 	}
+	m.goneInitOnce.Do(m.initGoneFromContent)
 	if m.goneFile != nil && int(pos.Line) < m.goneFile.LineCount() {
 		start := m.goneFile.PositionFor(m.goneFile.LineStart(int(pos.Line)+1), true)
 		if origin, ok := m.goneGeneratedOrigin(pos.Line); ok {
@@ -528,6 +531,7 @@ func (m *Mapper) PositionOffset(p Position) (int, error) {
 	// client opens the .gone source (the source and the parsed file are
 	// registered later). Look them up on demand rather than trusting only what
 	// existed at creation time.
+	m.goneInitOnce.Do(m.initGoneFromContent)
 	src, tf := m.goneSourceData()
 	if src != nil && tf != nil {
 		if off, ok := m.goneTokenOffset(p, src, tf); ok {
@@ -720,6 +724,25 @@ func (m *Mapper) goneSourceData() ([]byte, *token.File) {
 			}
 		}
 		goneMapsMu.Unlock()
+	}
+	if src == nil && strings.HasSuffix(m.URI.Path(), ".gone") {
+		// A .gone file that is not open in an editor has no client text in
+		// the registry: the server only sees its materialized Go view. The
+		// source is on disk. Record it when nobody registered one meanwhile
+		// (an open buffer always wins over the file on disk).
+		if data, err := os.ReadFile(m.URI.Path()); err == nil {
+			goneMapsMu.Lock()
+			if prev := goneSources[m.URI]; prev != nil {
+				src = prev
+			} else {
+				goneSources[m.URI] = data
+				if info, ok := goneMaps[m.URI]; ok && info.source == nil {
+					info.source = data
+				}
+				src = data
+			}
+			goneMapsMu.Unlock()
+		}
 	}
 	return src, tf
 }

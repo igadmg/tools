@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -212,6 +213,50 @@ type B struct {
 	want := protocol.Position{Line: 17, Character: 1} // .gone 18:2, B's field
 	if pos != want {
 		t.Errorf("OffsetPosition(B.Value) = %d:%d, want %d:%d", pos.Line, pos.Character, want.Line, want.Character)
+	}
+}
+
+// TestGoneMappingFromContent guards the mapper made from the materialized
+// content alone: a definition in another package resolves its target through
+// export data, so no parsego.Parse registered line maps for that file. The
+// mapper must learn them from the //line directives in the content, and find
+// the source on disk since the file is not open in an editor.
+func TestGoneMappingFromContent(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	gone := "package p\n\n" +
+		"type System struct {\n" +
+		"\tMeta int\n\n" +
+		"\tcfg int\n" +
+		"\tEntity int\n\n" +
+		"\tOther int\n" +
+		"}\n"
+	mat := fmt.Sprintf(`package p
+
+//line %[1]s:3
+type System struct {
+	Meta int
+	cfg int
+	Entity int
+	Other int
+}
+`, gonePath)
+	if err := os.WriteFile(gonePath, []byte(gone), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uri := protocol.URIFromPath(gonePath)
+	m := protocol.NewMapper(uri, []byte(mat))
+
+	start := strings.Index(mat, "Entity int")
+	rng, err := m.OffsetRange(start, start+len("Entity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := protocol.Range{
+		Start: protocol.Position{Line: 6, Character: 1},
+		End:   protocol.Position{Line: 6, Character: 7},
+	}
+	if rng != want {
+		t.Errorf("OffsetRange(Entity) = %v, want %v", rng, want)
 	}
 }
 
