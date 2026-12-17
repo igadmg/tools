@@ -43,7 +43,8 @@ func DocumentSymbols(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 	// ("selectionRange must be contained in fullRange").
 	goneFile := strings.HasSuffix(fh.URI().Path(), ".gone")
 	for _, decl := range pgf.File.Decls {
-		if goneFile && !protocol.SameGoneFile(pgf.Tok.PositionFor(decl.Pos(), true).Filename, fh.URI()) {
+		if goneFile && (!protocol.SameGoneFile(pgf.Tok.PositionFor(decl.Pos(), true).Filename, fh.URI()) ||
+			pgf.Mapper.GoneGeneratedPos(pgf.Tok, decl.Pos())) {
 			continue
 		}
 		switch decl := decl.(type) {
@@ -128,6 +129,11 @@ func PackageSymbols(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
 			pkgName = pgf.File.Name.Name
 		}
 		for _, decl := range pgf.File.Decls {
+			if strings.HasSuffix(pgf.URI.Path(), ".gone") &&
+				(!protocol.SameGoneFile(pgf.Tok.PositionFor(decl.Pos(), true).Filename, pgf.URI) ||
+					pgf.Mapper.GoneGeneratedPos(pgf.Tok, decl.Pos())) {
+				continue
+			}
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
 				if decl.Name.Name == "_" {
@@ -219,6 +225,7 @@ func funcSymbol(m *protocol.Mapper, tf *token.File, decl *ast.FuncDecl) (protoco
 		return protocol.DocumentSymbol{}, err
 	}
 	s.Detail = types.ExprString(decl.Type)
+	fixSymbolRange(&s)
 	return s, nil
 }
 
@@ -236,7 +243,23 @@ func typeSymbol(m *protocol.Mapper, tf *token.File, spec *ast.TypeSpec) (protoco
 		return protocol.DocumentSymbol{}, err
 	}
 	s.Kind, s.Detail, s.Children = typeDetails(m, tf, spec.Type)
+	fixSymbolRange(&s)
 	return s, nil
+}
+
+// fixSymbolRange makes a symbol valid for VS Code when a lowered .gone
+// declaration has a different shape than its source. An embedded field of an
+// entity/world is printed as a named field with a *Storage type, and a void
+// type as struct{}; the materialized node range then has no counterpart that
+// contains its (correct) selection range. Fall back to the selection range,
+// which the alignment mapped exactly.
+func fixSymbolRange(s *protocol.DocumentSymbol) {
+	if !s.Range.Contains(s.SelectionRange.Start) || !s.Range.Contains(s.SelectionRange.End) {
+		s.Range = s.SelectionRange
+	}
+	for i := range s.Children {
+		fixSymbolRange(&s.Children[i])
+	}
 }
 
 func typeDetails(m *protocol.Mapper, tf *token.File, typExpr ast.Expr) (kind protocol.SymbolKind, detail string, children []protocol.DocumentSymbol) {
@@ -274,6 +297,12 @@ func fieldListSymbols(m *protocol.Mapper, tf *token.File, fields *ast.FieldList,
 
 	var symbols []protocol.DocumentSymbol
 	for _, field := range fields.List {
+		// GONE: a field the lowering generated (MetaTag, Archetype, the
+		// storage fields of an entity) has no counterpart in the .gone
+		// source. Its range would not even contain its selection range.
+		if m.GoneGeneratedPos(tf, field.Pos()) {
+			continue
+		}
 		detail, children := "", []protocol.DocumentSymbol(nil)
 		if field.Type != nil {
 			_, detail, children = typeDetails(m, tf, field.Type)
@@ -304,6 +333,7 @@ func fieldListSymbols(m *protocol.Mapper, tf *token.File, fields *ast.FieldList,
 				child.SelectionRange = rng
 			}
 
+			fixSymbolRange(&child)
 			symbols = append(symbols, child)
 		} else {
 			for _, name := range field.Names {
@@ -321,6 +351,7 @@ func fieldListSymbols(m *protocol.Mapper, tf *token.File, fields *ast.FieldList,
 					child.SelectionRange = rng
 				}
 
+				fixSymbolRange(&child)
 				symbols = append(symbols, child)
 			}
 		}
@@ -349,5 +380,6 @@ func varSymbol(m *protocol.Mapper, tf *token.File, spec *ast.ValueSpec, name *as
 	if spec.Type != nil { // type may be missing from the syntax
 		_, s.Detail, s.Children = typeDetails(m, tf, spec.Type)
 	}
+	fixSymbolRange(&s)
 	return s, nil
 }

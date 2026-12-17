@@ -116,6 +116,9 @@ type Mapper struct {
 	goneIndex    *goneSourceIndex // identifier index of goneSource, for outgoing positions
 	goneIndexSrc []byte           // the source goneIndex was built from
 	goneInitOnce sync.Once        // initializes the mapping from //line directives
+	goneAlignMu  sync.Mutex
+	goneAlign    *goneAlignment // token alignment of the materialized and .gone text
+	goneAlignSrc []byte         // the source goneAlign was built from
 
 	// TODO(adonovan): adding an extra lineStart entry for EOF
 	// might simplify every method that accesses it. Try it out.
@@ -159,6 +162,9 @@ func (m *Mapper) SetGoneSource(content []byte) {
 	m.goneIndexMu.Lock()
 	m.goneIndex, m.goneIndexSrc = nil, nil
 	m.goneIndexMu.Unlock()
+	m.goneAlignMu.Lock()
+	m.goneAlign, m.goneAlignSrc = nil, nil
+	m.goneAlignMu.Unlock()
 }
 
 // NewMapper creates a new mapper for the given URI and content.
@@ -274,6 +280,28 @@ func (m *Mapper) goneGeneratedOrigin(line uint32) (Position, bool) {
 // (semantic tokens, inlay hints, references) should skip it rather than
 // pile it up there. Callers after one place (definition) may keep it.
 func (m *Mapper) GoneGenerated(offset int) bool {
+	if offset < 0 || offset > len(m.Content) || !strings.HasSuffix(m.URI.Path(), ".gone") {
+		return false
+	}
+	if m.goneDirectiveGenerated(offset) {
+		return true
+	}
+	// A token the alignment left unmatched was inserted by the lowering:
+	// it has no counterpart in the .gone source either. Do not map it onto
+	// an unrelated source line (and do not count it as a user reference).
+	if src, _ := m.goneSourceData(); src != nil {
+		if al := m.goneAlignmentFor(src); al != nil {
+			if i := al.matTokenAt(offset); i >= 0 {
+				return al.mat[i].srcOff < 0
+			}
+		}
+	}
+	return false
+}
+
+// goneDirectiveGenerated reports whether the materialized line of offset
+// carries a //line directive naming a generated .gone.gen.go file.
+func (m *Mapper) goneDirectiveGenerated(offset int) bool {
 	if m.goneGen == nil || offset < 0 || offset > len(m.Content) {
 		return false
 	}
@@ -283,7 +311,7 @@ func (m *Mapper) GoneGenerated(offset int) bool {
 
 // GoneGeneratedPos is GoneGenerated for a token.Pos of tf.
 func (m *Mapper) GoneGeneratedPos(tf *token.File, pos token.Pos) bool {
-	if m.goneGen == nil || tf == nil || !pos.IsValid() {
+	if tf == nil || !pos.IsValid() {
 		return false
 	}
 	off, err := safetoken.Offset(tf, pos)
@@ -432,6 +460,9 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 			// up in the .gone source, preferring the candidate in the
 			// declaration and on the line it was printed from.
 			if src, _ := m.goneSourceData(); src != nil {
+				if got, ok := m.goneAlignedPosition(offset, src, want); ok {
+					return got, nil
+				}
 				if got, ok := m.goneSourcePosition(offset, int(pos.Line), want, src); ok {
 					return got, nil
 				}
@@ -533,6 +564,11 @@ func (m *Mapper) PositionOffset(p Position) (int, error) {
 	// existed at creation time.
 	m.goneInitOnce.Do(m.initGoneFromContent)
 	src, tf := m.goneSourceData()
+	if src != nil {
+		if off, ok := m.goneAlignedOffset(p, src); ok {
+			return off, nil
+		}
+	}
 	if src != nil && tf != nil {
 		if off, ok := m.goneTokenOffset(p, src, tf); ok {
 			return off, nil

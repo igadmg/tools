@@ -410,3 +410,105 @@ func F() {}
 		t.Error("GoneGenerated(GetX) = false: callers that enumerate positions would pile it on the entity")
 	}
 }
+
+// TestGoneAlignmentThroughReformatting guards the outgoing mapping when the
+// materializer joins a multi-line expression into one printed line. Line
+// arithmetic guesses a source line near the function signature; the token
+// alignment lands on the statement's own line (a hover or reference range
+// there was mapped to the signature before).
+func TestGoneAlignmentThroughReformatting(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	gone := "package p\n\n" +
+		"func f() (small, big []int) {\n" +
+		"\tsmall = []int{\n" +
+		"\t\t1, 2, 3, 4, 5, 6,\n" +
+		"\t}\n" +
+		"\tbig = []int{\n" +
+		"\t\t7, 8, 9, 10, 11, 12,\n" +
+		"\t}\n" +
+		"\t_ = big\n" +
+		"}\n"
+	mat := fmt.Sprintf(`package p
+
+//line %[1]s:3
+func f() (small, big []int) {
+	small = []int{1, 2, 3, 4, 5, 6}
+	big = []int{7, 8, 9, 10, 11, 12}
+	_ = big
+}
+`, gonePath)
+	m, _ := goneMaterialized(t, gonePath, mat)
+	m.SetGoneSource([]byte(gone))
+
+	// The second `big` in the materialized text is the declaration's own
+	// line (.gone 7), not the result parameter on .gone 3.
+	off := strings.Index(mat, "big = []int")
+	pos, err := m.OffsetPosition(off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.Position{Line: 6, Character: 1}); pos != want {
+		t.Errorf("OffsetPosition(big = ...) = %d:%d, want %d:%d", pos.Line, pos.Character, want.Line, want.Character)
+	}
+
+	// The end of the printed statement is the closing brace on .gone 9.
+	end := off + len("big = []int{7, 8, 9, 10, 11, 12}")
+	pos, err = m.OffsetPosition(end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.Position{Line: 8, Character: 2}); pos != want {
+		t.Errorf("OffsetPosition(end big = ...) = %d:%d, want %d:%d", pos.Line, pos.Character, want.Line, want.Character)
+	}
+	rng, err := m.OffsetRange(off, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.Range{Start: protocol.Position{Line: 6, Character: 1}, End: protocol.Position{Line: 8, Character: 2}}); rng != want {
+		t.Errorf("OffsetRange(big = ...) = %v, want %v", rng, want)
+	}
+}
+
+// TestGoneAlignmentGeneratedFields guards that fields the lowering adds to an
+// entity (ecs.MetaTag, ecs.Archetype) get no source line, while the user's
+// field after them keeps its own line. The document symbol tests then drop
+// the generated children (their range would not contain selectionRange).
+func TestGoneAlignmentGeneratedFields(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	gone := "package p\n\n" +
+		"type T entity {\n" +
+		"\n" +
+		"\tF *int\n" +
+		"}\n"
+	mat := fmt.Sprintf(`package p
+
+//line %[1]s:3
+type T struct {
+	ecs.MetaTag `+"`ecs:\"archetype\"`"+`
+	ecs.Archetype
+	F *int
+}
+`, gonePath)
+	m, _ := goneMaterialized(t, gonePath, mat)
+	m.SetGoneSource([]byte(gone))
+
+	meta := strings.Index(mat, "MetaTag")
+	if !m.GoneGenerated(meta) {
+		t.Error("GoneGenerated(MetaTag) = false, want true: lowering generated the field")
+	}
+	arch := strings.Index(mat, "Archetype")
+	if !m.GoneGenerated(arch) {
+		t.Error("GoneGenerated(Archetype) = false, want true: lowering generated the field")
+	}
+	f := strings.Index(mat, "F *int")
+	if m.GoneGenerated(f) {
+		t.Error("GoneGenerated(F) = true, want false: F is the user's field")
+	}
+	pos, err := m.OffsetPosition(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.Position{Line: 4, Character: 1}); pos != want {
+		t.Errorf("OffsetPosition(F) = %d:%d, want %d:%d", pos.Line, pos.Character, want.Line, want.Character)
+	}
+}
