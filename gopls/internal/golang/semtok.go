@@ -159,6 +159,13 @@ func (tv *tokenVisitor) visit() {
 			if c.End() <= tv.start || c.Pos() >= tv.end {
 				continue
 			}
+			// GONE: the //line directives of a materialized .gone file
+			// are not in the source the client colors; mapped there, each
+			// would be a comment token on the line above its declaration
+			// (often an empty one), as long as the directive.
+			if tv.pgf.Mapper.IsGone() && strings.HasPrefix(c.Text, "//line ") {
+				continue
+			}
 			tv.comment(c, importByName)
 		}
 	}

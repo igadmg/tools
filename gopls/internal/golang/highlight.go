@@ -50,6 +50,12 @@ func Highlight(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rn
 	}
 	var ranges []protocol.DocumentHighlight
 	for rng, kind := range result {
+		// GONE: an occurrence in generated code has no place in the .gone
+		// source; its range would collapse onto the entity it was generated
+		// for (an empty range at a field, or at the start of the file).
+		if pgf.Mapper.GoneGeneratedPos(pgf.Tok, rng.Pos()) {
+			continue
+		}
 		rng, err := pgf.NodeRange(rng)
 		if err != nil {
 			return nil, err

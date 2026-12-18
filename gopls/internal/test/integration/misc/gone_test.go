@@ -1,0 +1,196 @@
+// Copyright 2026 The GONE Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package misc
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/tools/gopls/internal/protocol"
+	. "golang.org/x/tools/gopls/internal/test/integration"
+)
+
+// goneSource is a .gone file as the editor holds it. Its materialized text
+// (goneMaterialized) maps every declaration back to it with a //line
+// directive, and adds GetPlayer: generated code, an ecs:"a" accessor, named
+// <file>.gone.gen.go at the field it reads (line 6, column 2).
+const goneSource = `
+-- go.mod --
+module mod.com
+
+go 1.22
+-- v.gone --
+package p
+
+import "os"
+
+type T struct {
+	Player int
+}
+
+func (t T) Use() int {
+	n := t.Player + t.Player
+	return n
+}
+
+func (t T) Use2() int {
+	return t.GetPlayer()
+}
+
+var _ = os.Args
+-- other.go --
+package p
+
+func Other() int { return 0 }
+`
+
+const goneMaterialized = `package p
+
+//line %[1]s:3
+import "os"
+//line %[1]s:5
+type T struct {
+	Player int
+}
+//line %[1]s:9
+func (t T) Use() int {
+	n := t.Player + t.Player
+	return n
+}
+//line %[1]s:14
+func (t T) Use2() int {
+	return t.GetPlayer()
+}
+//line %[1]s:18
+var _ = os.Args
+//line %[1]s.gen.go:6:2
+func (t T) GetPlayer() int {
+	return t.Player
+}
+`
+
+// runGone runs f in a workspace with v.gone materialized the way the GONE
+// driver does it: a manifest (GONE_OVERLAY) maps the .gone source to a
+// virtual zz_gone_materialized_0_v.go of its package, backed by the
+// materialized text. Only the in-process mode runs: the separate process
+// mode of the runner is Linux-only.
+func runGone(t *testing.T, f func(t *testing.T, env *Env)) {
+	manifest := filepath.Join(t.TempDir(), "overlay.json")
+	t.Setenv("GONE_OVERLAY", manifest)
+	WithOptions(Modes(Default)).Run(t, goneSource, func(t *testing.T, env *Env) {
+		gonePath := env.Sandbox.Workdir.AbsPath("v.gone")
+		virtual := env.Sandbox.Workdir.AbsPath("zz_gone_materialized_0_v.go")
+		real := filepath.Join(filepath.Dir(manifest), "v.go")
+		if err := os.WriteFile(real, fmt.Appendf(nil, goneMaterialized, gonePath), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(map[string]map[string]string{
+			"Replace": {virtual: real},
+			"Gone":    {gonePath: virtual},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifest, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// The workspace loaded before the manifest existed: reload it.
+		env.WriteWorkspaceFile("go.mod", "module mod.com\n\ngo 1.22\n\n// materialized\n")
+		env.AfterChange()
+		env.OpenFile("v.gone")
+		f(t, env)
+	})
+}
+
+// TestGoneReloadKeepsPackage guards the reload of an open .gone file. An
+// import change in a .go file of its package marks the package for reload;
+// gopls then loads the .gone file with a file= query, which go list answers
+// with no package for a .gone path (the package lists its virtual file).
+// The file lost its package, and every request on it failed with "no
+// package metadata" until gopls restarted.
+func TestGoneReloadKeepsPackage(t *testing.T) {
+	runGone(t, func(t *testing.T, env *Env) {
+		use := env.RegexpSearch("v.gone", `t\.(Player) \+`)
+		env.Hover(use) // the package is loaded
+
+		env.OpenFile("other.go")
+		env.EditBuffer("other.go", protocol.TextEdit{
+			Range:   protocol.Range{Start: protocol.Position{Line: 1}, End: protocol.Position{Line: 1}},
+			NewText: "\nimport \"os\"\n\nvar _ = os.Args\n",
+		})
+		// No AfterChange: the diagnostics of other.go would reload the
+		// package by other.go first. The editor asks about the .gone file
+		// at once, as here.
+
+		if content, _ := env.Hover(use); content == nil || !strings.Contains(content.Value, "Player int") {
+			t.Errorf("hover on Player after the reload = %v, want the field", content)
+		}
+		loc := env.FirstDefinition(use)
+		if want := env.RegexpSearch("v.gone", `(Player) int`); loc != want {
+			t.Errorf("definition of Player after the reload = %v, want %v", loc, want)
+		}
+	})
+}
+
+// TestGoneSemanticTokens guards the semantic tokens of a .gone file: the
+// //line directives of the materialized text are not in the source, and
+// were reported as comment tokens as long as the directive on the line
+// above each declaration, past the end of that (often empty) line.
+func TestGoneSemanticTokens(t *testing.T) {
+	runGone(t, func(t *testing.T, env *Env) {
+		// SemanticTokensFull fails on a token past the end of its line.
+		for _, tok := range env.SemanticTokensFull("v.gone") {
+			if tok.TokenType == "comment" {
+				t.Errorf("comment token %q in a file without comments", tok.Token)
+			}
+			if strings.Contains(tok.Token, "\n") {
+				t.Errorf("%s token %q spans lines", tok.TokenType, tok.Token)
+			}
+		}
+	})
+}
+
+// TestGoneGeneratedRanges guards the ranges of generated code. A use of a
+// field in a generated accessor was highlighted as an empty range at the
+// field (and a definition in generated code without a position at the start
+// of the file); the definition of the accessor itself was an empty range at
+// the field, which the editor cannot show.
+func TestGoneGeneratedRanges(t *testing.T) {
+	runGone(t, func(t *testing.T, env *Env) {
+		buf := env.BufferText("v.gone")
+		lines := strings.Split(buf, "\n")
+		text := func(r protocol.Range) string {
+			if r.Start.Line != r.End.Line || int(r.Start.Line) >= len(lines) {
+				return ""
+			}
+			line := lines[r.Start.Line]
+			if int(r.End.Character) > len(line) || r.Start.Character > r.End.Character {
+				return ""
+			}
+			return line[r.Start.Character:r.End.Character]
+		}
+
+		// Not in a return statement: there gopls also highlights the
+		// control flow of the function.
+		hl := env.DocumentHighlight(env.RegexpSearch("v.gone", `t\.(Player) \+`))
+		if len(hl) != 3 {
+			t.Errorf("highlights of Player = %v, want the field and its two uses in Use", hl)
+		}
+		for _, h := range hl {
+			if got := text(h.Range); got != "Player" {
+				t.Errorf("highlight %v covers %q, want Player", h.Range, got)
+			}
+		}
+
+		loc := env.FirstDefinition(env.RegexpSearch("v.gone", `t\.(GetPlayer)\(\)`))
+		if want := env.RegexpSearch("v.gone", `(Player) int`); loc != want {
+			t.Errorf("definition of the generated GetPlayer = %v (%q), want the field %v", loc.Range, text(loc.Range), want.Range)
+		}
+	})
+}

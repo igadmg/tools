@@ -69,6 +69,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/tools/gopls/internal/util/bug"
@@ -450,6 +452,12 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 			startPosition = endPosition
 		case endGen && !startGen:
 			endPosition = startPosition
+		case startGen && endGen && end > start && startPosition == endPosition:
+			// A whole range in generated code (the name of a generated
+			// declaration, a definition target) is at its entity: give it
+			// the extent of the name there, a field or a type, rather than
+			// an empty range the client cannot show.
+			endPosition = m.goneIdentEnd(startPosition)
 		}
 	}
 	if m.goneFile != nil && ComparePosition(endPosition, startPosition) < 0 {
@@ -459,6 +467,46 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 		endPosition = startPosition
 	}
 	return Range{Start: startPosition, End: endPosition}, nil
+}
+
+// goneIdentEnd returns the end of the identifier that starts at p in the
+// .gone source, or p if none starts there.
+func (m *Mapper) goneIdentEnd(p Position) Position {
+	src, _ := m.goneSourceData()
+	if src == nil {
+		return p
+	}
+	line := src
+	for i := uint32(0); i < p.Line; i++ {
+		nl := bytes.IndexByte(line, '\n')
+		if nl < 0 {
+			return p
+		}
+		line = line[nl+1:]
+	}
+	if nl := bytes.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	// UTF-16 column to byte offset in the line.
+	col, off := uint32(0), 0
+	for off < len(line) && col < p.Character {
+		r, size := utf8.DecodeRune(line[off:])
+		off += size
+		col += uint32(utf16.RuneLen(r))
+	}
+	if col != p.Character {
+		return p
+	}
+	end := p
+	for off < len(line) {
+		r, size := utf8.DecodeRune(line[off:])
+		if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			break
+		}
+		off += size
+		end.Character += uint32(utf16.RuneLen(r))
+	}
+	return end
 }
 
 // OffsetPosition converts a byte offset to a protocol (UTF-16) position.

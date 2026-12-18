@@ -92,7 +92,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 				standalone = true
 				query = append(query, uri.Path())
 			} else {
-				query = append(query, fmt.Sprintf("file=%s", uri.Path()))
+				query = append(query, fmt.Sprintf("file=%s", goneQueryPath(uri.Path())))
 			}
 
 		case moduleLoadScope:

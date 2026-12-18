@@ -130,6 +130,19 @@ func goneVirtualPath(path string) (string, bool) {
 	return "", false
 }
 
+// goneQueryPath is the path a file= query of go list names for path: go list
+// does not know a .gone source (its package lists the virtual file the
+// source is materialized to), so a file load of the .gone path itself finds
+// no package. gopls loads an open file that way whenever its package must be
+// reloaded (MetadataForFile), and the .gone file would lose its package for
+// good: every request on it then fails with "no package metadata".
+func goneQueryPath(path string) string {
+	if virtual, ok := goneVirtualPath(path); ok {
+		return virtual
+	}
+	return path
+}
+
 // goneSourceForVirtual reports the .gone source a virtual generated file
 // stands for. The go list overlay compiles the virtual file; the client only
 // knows the .gone path, so metadata and packages are rewritten to it.
