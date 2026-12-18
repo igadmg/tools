@@ -54,6 +54,13 @@ type goneOverlay struct {
 	virtual map[string]string // .gone path -> virtual .go path
 	source  map[string]string // virtual .go path -> .gone path
 	replace map[string]string // virtual .go path -> materialized file
+
+	// A virtual file that stands for no .gone source (generator output
+	// kept in the cache, query files, the generated part of a .go source)
+	// is a whole Go file of its own: gopls knows it by the file it names,
+	// which the client can open, and go list by its virtual path.
+	alias   map[string]string // virtual .go path -> its file
+	aliasOf map[string]string // file -> virtual .go path
 }
 
 var (
@@ -96,6 +103,8 @@ func goneManifest() *goneOverlay {
 		virtual: make(map[string]string, len(ov.Gone)),
 		source:  make(map[string]string, len(ov.Gone)),
 		replace: make(map[string]string, len(ov.Replace)),
+		alias:   make(map[string]string),
+		aliasOf: make(map[string]string),
 	}
 	for gone, virtual := range ov.Gone {
 		state.virtual[gone] = virtual
@@ -106,6 +115,10 @@ func goneManifest() *goneOverlay {
 	}
 	for virtual, real := range ov.Replace {
 		state.replace[virtual] = real
+		if _, ok := state.source[virtual]; !ok && real != "" {
+			state.alias[virtual] = real
+			state.aliasOf[real] = virtual
+		}
 	}
 	goneState, goneMod, goneSize = state, fi.ModTime(), fi.Size()
 	return state
@@ -136,11 +149,29 @@ func goneVirtualPath(path string) (string, bool) {
 // no package. gopls loads an open file that way whenever its package must be
 // reloaded (MetadataForFile), and the .gone file would lose its package for
 // good: every request on it then fails with "no package metadata".
+//
+// The file of an alias (goneAliasPath) is not in a package directory at
+// all: go list knows it by its virtual path too.
 func goneQueryPath(path string) string {
 	if virtual, ok := goneVirtualPath(path); ok {
 		return virtual
 	}
+	if ov := goneManifest(); ov != nil {
+		if virtual, ok := ov.aliasOf[path]; ok {
+			return virtual
+		}
+	}
 	return path
+}
+
+// goneAliasPath reports the file a virtual file that stands for no .gone
+// source names (goneOverlay.alias).
+func goneAliasPath(path string) (string, bool) {
+	if ov := goneManifest(); ov != nil {
+		real, ok := ov.alias[path]
+		return real, ok
+	}
+	return "", false
 }
 
 // goneSourceForVirtual reports the .gone source a virtual generated file
@@ -155,11 +186,15 @@ func goneSourceForVirtual(path string) (string, bool) {
 }
 
 // goneSourceURIs maps the virtual generated files of a package to their
-// .gone sources.
+// .gone sources, and the other virtual files to the files they name: a
+// location in one (the definition of a generated function) must be a file
+// the client can open, and the virtual path is in no directory (D98).
 func goneSourceURIs(uris []protocol.DocumentURI) []protocol.DocumentURI {
 	for i, uri := range uris {
 		if source, ok := goneSourceForVirtual(uri.Path()); ok {
 			uris[i] = protocol.URIFromPath(source)
+		} else if real, ok := goneAliasPath(uri.Path()); ok {
+			uris[i] = protocol.URIFromPath(real)
 		}
 	}
 	return uris
