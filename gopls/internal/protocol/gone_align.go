@@ -169,7 +169,16 @@ func buildGoneAlignment(m *Mapper, src []byte) *goneAlignment {
 // GoneGenerated is asked at token starts (an identifier right after '.', '('
 // or '{' is a different token from the punctuation before it).
 func (a *goneAlignment) matTokenAt(offset int) int {
+	return a.matTokenAtSide(offset, false)
+}
+
+// matTokenAtSide is matTokenAt; with atEnd, the token ending at offset wins
+// over the next token starting there (offset is the end of a range).
+func (a *goneAlignment) matTokenAtSide(offset int, atEnd bool) int {
 	i := sort.Search(len(a.mat), func(i int) bool { return a.mat[i].off >= offset })
+	if atEnd && i > 0 && a.mat[i-1].end == offset {
+		return i - 1
+	}
 	if i < len(a.mat) && a.mat[i].off == offset {
 		return i
 	}
@@ -197,12 +206,13 @@ func (a *goneAlignment) srcTokenAt(offset int) int {
 // the token alignment. want is the line-arithmetic position, returned for a
 // token the lowering generated (callers that enumerate positions should skip
 // those via GoneGenerated; callers after one place may keep the anchor).
-func (m *Mapper) goneAlignedPosition(offset int, src []byte, want Position) (Position, bool) {
+// atEnd: offset ends a range, see matTokenAtSide.
+func (m *Mapper) goneAlignedPosition(offset int, atEnd bool, src []byte, want Position) (Position, bool) {
 	al := m.goneAlignmentFor(src)
 	if al == nil {
 		return Position{}, false
 	}
-	i := al.matTokenAt(offset)
+	i := al.matTokenAtSide(offset, atEnd)
 	if i < 0 {
 		return Position{}, false
 	}

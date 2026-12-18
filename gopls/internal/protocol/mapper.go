@@ -403,7 +403,11 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("start: %v", err)
 	}
-	endPosition, err := m.OffsetPosition(end)
+	// GONE: the end of a non-empty range closes the token before it. In the
+	// .gone source the next printed token may be lines away (a trailing
+	// comma, a closing parenthesis the printer joined onto the line), or
+	// have no counterpart at all.
+	endPosition, err := m.offsetPositionSide(end, end > start)
 	if err != nil {
 		return Range{}, fmt.Errorf("end: %v", err)
 	}
@@ -412,7 +416,11 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 	// other end, in user code, rather than end before it starts or span
 	// unrelated lines.
 	if m.goneGen != nil {
-		switch startGen, endGen := m.GoneGenerated(start), m.GoneGenerated(end); {
+		endGenOff := end
+		if end > start {
+			endGenOff = end - 1
+		}
+		switch startGen, endGen := m.GoneGenerated(start), m.GoneGenerated(endGenOff); {
 		case startGen && !endGen:
 			startPosition = endPosition
 		case endGen && !startGen:
@@ -430,6 +438,13 @@ func (m *Mapper) OffsetRange(start, end int) (Range, error) {
 
 // OffsetPosition converts a byte offset to a protocol (UTF-16) position.
 func (m *Mapper) OffsetPosition(offset int) (Position, error) {
+	return m.offsetPositionSide(offset, false)
+}
+
+// offsetPositionSide is OffsetPosition. For a .gone mapper, atEnd says that
+// offset ends a range: at a token boundary it then belongs to the token
+// ending there rather than to the one starting there.
+func (m *Mapper) offsetPositionSide(offset int, atEnd bool) (Position, error) {
 	pos, err := m.offsetPosition(offset)
 	if err != nil {
 		return pos, err
@@ -460,7 +475,7 @@ func (m *Mapper) OffsetPosition(offset int) (Position, error) {
 			// up in the .gone source, preferring the candidate in the
 			// declaration and on the line it was printed from.
 			if src, _ := m.goneSourceData(); src != nil {
-				if got, ok := m.goneAlignedPosition(offset, src, want); ok {
+				if got, ok := m.goneAlignedPosition(offset, atEnd, src, want); ok {
 					return got, nil
 				}
 				if got, ok := m.goneSourcePosition(offset, int(pos.Line), want, src); ok {
