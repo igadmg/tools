@@ -22,6 +22,15 @@ func SetGoneMapper(mapper *Mapper, tok *token.File) {
 	if !strings.HasSuffix(mapper.URI.Path(), ".gone") {
 		return
 	}
+	// A header-only parse (code actions, inlay hints and other requests that
+	// need only the imports) stops after the import declarations: tok has no
+	// lines past them. Its maps would cover only the header, and registered
+	// for the URI they would replace those of the full parse for every
+	// mapper made afterwards. The mapper builds complete maps from its
+	// content on first use instead.
+	if !goneTokCovers(tok, mapper.Content) {
+		return
+	}
 	toMat := make(map[uint32]uint32)
 	toGone := make(map[uint32]uint32)
 	same := NewGoneFileMatcher(mapper.URI)

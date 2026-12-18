@@ -184,11 +184,36 @@ func NewMapper(uri DocumentURI, content []byte) *Mapper {
 	}
 	goneMapsMu.Unlock()
 	if ok {
-		m.SetGoneLines(gi.toMat, gi.toGone)
-		m.SetGoneFile(gi.tf)
+		// The registered maps come from the last parse of the URI, which may
+		// be of another text: an older materialization, or a header-only
+		// parse whose token.File stops after the imports. Line maps of
+		// another text send positions to wrong lines (past the header, to
+		// the materialized line itself); the client text is the same for
+		// any of them. initGoneFromContent builds the maps of this text.
+		if goneTokCovers(gi.tf, content) {
+			m.SetGoneLines(gi.toMat, gi.toGone)
+			m.SetGoneFile(gi.tf)
+		}
 		m.SetGoneSource(gi.source)
 	}
 	return m
+}
+
+// goneTokCovers reports whether tf is the token.File of a complete parse of
+// content: same size and a line table up to its last line. A header-only
+// parse (parser.ImportsOnly) has the size, but its line table ends where the
+// parser stopped.
+func goneTokCovers(tf *token.File, content []byte) bool {
+	if tf == nil || tf.Size() != len(content) {
+		return false
+	}
+	lines := 1
+	for i, b := range content {
+		if b == '\n' && i+1 < len(content) {
+			lines++
+		}
+	}
+	return tf.LineCount() == lines
 }
 
 // IsGone reports whether the mapper presents a .gone source through the
@@ -770,7 +795,7 @@ func (m *Mapper) goneSourceData() ([]byte, *token.File) {
 			src = goneSources[m.URI]
 		}
 		if tf == nil {
-			if info, ok := goneMaps[m.URI]; ok {
+			if info, ok := goneMaps[m.URI]; ok && goneTokCovers(info.tf, m.Content) {
 				tf = info.tf
 			}
 		}

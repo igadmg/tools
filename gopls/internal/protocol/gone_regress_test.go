@@ -6,6 +6,8 @@ package protocol_test
 
 import (
 	"fmt"
+	"go/parser"
+	"go/token"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -315,5 +317,79 @@ func TestGoneAlignmentLargeFile(t *testing.T) {
 	}
 	if want := (protocol.Position{Line: 2 + 1999*4 + 1, Character: 1}); pos != want {
 		t.Errorf("OffsetPosition(X1999) = %v, want %v", pos, want)
+	}
+}
+
+// A header-only parse of a .gone file (code actions and inlay hints parse
+// only the imports) must not replace the line maps of the full parse: the
+// next mapper made for the file (a definition target) took its token.File,
+// whose line table ends after the imports, and reported every position past
+// them at its materialized line (WorldMapViewEntity, .gone line 51, went to
+// line 55).
+func TestGoneHeaderParseKeepsLineMaps(t *testing.T) {
+	gonePath := filepath.Join(t.TempDir(), "x.gone")
+	gone := "package p\n\n" +
+		"import (\n\t\"fmt\"\n)\n\n" +
+		"var _ = fmt.Sprint\n\n" +
+		"func f() {\n\tfmt.Println(1)\n\tfmt.Println(2)\n\tfmt.Println(3)\n}\n\n\n\n\n\n" +
+		"type E entity {\n" +
+		"\tA int\n" +
+		"}\n"
+	// As the materializer prints it: one import per declaration, each
+	// under its own directive.
+	mat := fmt.Sprintf(`package p
+
+//line %[1]s:4
+import "fmt"
+//line %[1]s:7
+var _ = fmt.Sprint
+//line %[1]s:9
+func f() {
+	fmt.Println(1)
+	fmt.Println(2)
+	fmt.Println(3)
+}
+//line %[1]s:19
+type E struct {
+	ecs.MetaTag `+"`ecs:\"archetype\"`"+`
+	A int
+}
+`, gonePath)
+	uri := protocol.URIFromPath(gonePath)
+	protocol.SetGoneSource(uri, []byte(gone))
+	defer protocol.SetGoneSource(uri, nil)
+
+	parse := func(mode parser.Mode) {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, gonePath, mat, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protocol.SetGoneMapper(protocol.NewMapper(uri, []byte(mat)), fset.File(f.Pos()))
+	}
+	parse(parser.ParseComments)
+	parse(parser.ImportsOnly | parser.ParseComments)
+
+	m := protocol.NewMapper(uri, []byte(mat))
+	off := strings.Index(mat, "E struct")
+	got, err := m.OffsetRange(off, off+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := rng(18, 5, 18, 6); got != want {
+		t.Errorf("range of E after a header-only parse = %v, want %v", got, want)
+	}
+
+	// A mapper of another text (an older materialization) does not take the
+	// registered maps either: it builds its own from its //line directives.
+	older := strings.Replace(mat, ":19\n", ":20\n", 1)
+	m = protocol.NewMapper(uri, []byte(older))
+	off = strings.Index(older, "E struct")
+	pos, err := m.OffsetPosition(off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pos.Line != 18 && pos.Line != 19 {
+		t.Errorf("OffsetPosition(E) in an older text = %v, want line 18 or 19", pos)
 	}
 }
