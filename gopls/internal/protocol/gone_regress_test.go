@@ -16,17 +16,49 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 )
 
+// goneCodeIndex returns the byte offset of the n-th (0-based) occurrence of
+// s in mat outside its //line directives. A directive carries the absolute
+// path of the temporary source, whose name comes from TMPDIR: it may contain
+// "x", "b" or any other text the test searches for in the code.
+func goneCodeIndex(mat, s string, n int) int {
+	for off := 0; off < len(mat); {
+		j := strings.Index(mat[off:], s)
+		if j < 0 {
+			return -1
+		}
+		j += off
+		lineStart := strings.LastIndexByte(mat[:j], '\n') + 1
+		if !strings.HasPrefix(mat[lineStart:], "//line ") {
+			if n == 0 {
+				return j
+			}
+			n--
+		}
+		off = j + 1
+	}
+	return -1
+}
+
+// goneCodeLastIndex is the offset of the last occurrence of s in the code
+// of mat, outside its //line directives.
+func goneCodeLastIndex(mat, s string) int {
+	last := -1
+	for n := 0; ; n++ {
+		off := goneCodeIndex(mat, s, n)
+		if off < 0 {
+			return last
+		}
+		last = off
+	}
+}
+
 // rangeOf returns the range OffsetRange gives for the n-th (0-based)
-// occurrence of s in mat.
+// occurrence of s in the code of mat.
 func rangeOf(t *testing.T, m *protocol.Mapper, mat, s string, n int) protocol.Range {
 	t.Helper()
-	off := -1
-	for i := 0; i <= n; i++ {
-		j := strings.Index(mat[off+1:], s)
-		if j < 0 {
-			t.Fatalf("occurrence %d of %q not found", n, s)
-		}
-		off += 1 + j
+	off := goneCodeIndex(mat, s, n)
+	if off < 0 {
+		t.Fatalf("occurrence %d of %q not found", n, s)
 	}
 	rng, err := m.OffsetRange(off, off+len(s))
 	if err != nil {
@@ -68,7 +100,7 @@ func f(a, b int) int {
 	if got, want := rangeOf(t, m, mat, "a, b", 1), rng(4, 2, 5, 3); got != want {
 		t.Errorf("range of a, b in g(a, b) = %v, want %v", got, want)
 	}
-	off := strings.Index(mat, "g(a") + len("g(")
+	off := goneCodeIndex(mat, "g(a", 0) + len("g(")
 	got, err := m.OffsetRange(off, off+1)
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +165,7 @@ func f(v int) int {
 	if got, want := rangeOf(t, m, mat, "v.", 0), rng(3, 8, 3, 9); got.Start != want.Start {
 		t.Errorf("range of v = %v, want start %v", got, want.Start)
 	}
-	off := strings.Index(mat, "v.get")
+	off := goneCodeIndex(mat, "v.get", 0)
 	got, err := m.OffsetRange(off, off+1)
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +203,7 @@ type S struct {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := strings.Index(mat, "B int"); off != want {
+	if want := goneCodeIndex(mat, "B int", 0); off != want {
 		t.Errorf("PositionOffset(B) = %d, want %d", off, want)
 	}
 }
@@ -204,7 +236,7 @@ func f() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := strings.Index(mat, "x := s"); off != want {
+	if want := goneCodeIndex(mat, "x := s", 0); off != want {
 		t.Errorf("PositionOffset(x) = %d, want %d", off, want)
 	}
 }
@@ -307,7 +339,7 @@ func TestGoneAlignmentLargeFile(t *testing.T) {
 	m.SetGoneSource([]byte(gone.String()))
 
 	start := time.Now()
-	off := strings.Index(matS, "X1999 int")
+	off := goneCodeIndex(matS, "X1999 int", 0)
 	pos, err := m.OffsetPosition(off)
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +403,7 @@ type E struct {
 	parse(parser.ImportsOnly | parser.ParseComments)
 
 	m := protocol.NewMapper(uri, []byte(mat))
-	off := strings.Index(mat, "E struct")
+	off := goneCodeIndex(mat, "E struct", 0)
 	got, err := m.OffsetRange(off, off+1)
 	if err != nil {
 		t.Fatal(err)
@@ -384,7 +416,7 @@ type E struct {
 	// registered maps either: it builds its own from its //line directives.
 	older := strings.Replace(mat, ":19\n", ":20\n", 1)
 	m = protocol.NewMapper(uri, []byte(older))
-	off = strings.Index(older, "E struct")
+	off = goneCodeIndex(older, "E struct", 0)
 	pos, err := m.OffsetPosition(off)
 	if err != nil {
 		t.Fatal(err)

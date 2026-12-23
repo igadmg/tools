@@ -52,7 +52,7 @@ func (Id) GetX() int {
 `, gonePath)
 	m, _ := goneMaterialized(t, gonePath, src)
 
-	pos, err := m.OffsetPosition(strings.Index(src, "F()"))
+	pos, err := m.OffsetPosition(goneCodeIndex(src, "F()", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func (Id) GetX() int {
 	// the .gone source: they are anchored at its start, not spread over
 	// unrelated source lines.
 	for _, s := range []string{"GetX", "return 0"} {
-		pos, err := m.OffsetPosition(strings.Index(src, s))
+		pos, err := m.OffsetPosition(goneCodeIndex(src, s, 0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,7 +75,7 @@ func (Id) GetX() int {
 
 	// Callers that enumerate positions skip generated code by asking.
 	for s, want := range map[string]bool{"F()": false, "GetX": true, "return 0": true, "package": false} {
-		if got := m.GoneGenerated(strings.Index(src, s)); got != want {
+		if got := m.GoneGenerated(goneCodeIndex(src, s, 0)); got != want {
 			t.Errorf("GoneGenerated(%q) = %v, want %v", s, got, want)
 		}
 	}
@@ -84,7 +84,7 @@ func (Id) GetX() int {
 	// whichever end that is: it neither ends before it starts nor runs
 	// from the top of the file.
 	fPos := protocol.Position{Line: 2, Character: 5}
-	rng, err := m.OffsetRange(strings.Index(src, "F()"), strings.Index(src, "return 0"))
+	rng, err := m.OffsetRange(goneCodeIndex(src, "F()", 0), goneCodeIndex(src, "return 0", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func (Id) GetX() int { return 0 }
 func F() {}
 `, gonePath)
 	m2, _ := goneMaterialized(t, gonePath, src2)
-	rng, err = m2.OffsetRange(strings.Index(src2, "GetX"), strings.Index(src2, "F()"))
+	rng, err = m2.OffsetRange(goneCodeIndex(src2, "GetX", 0), goneCodeIndex(src2, "F()", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,10 +148,10 @@ func (s *System) Use() {
 		off  int
 		want protocol.Position
 	}{
-		{"System", strings.Index(mat, "System struct"), protocol.Position{Line: 2, Character: 5}},           // .gone 3:6, declaration line
-		{"Entity", strings.Index(mat, "Entity int"), protocol.Position{Line: 6, Character: 1}},              // .gone 7:2
-		{"Other", strings.Index(mat, "Other int"), protocol.Position{Line: 8, Character: 1}},                // .gone 9:2
-		{"s.Entity", strings.Index(mat, "s.Entity") + len("s."), protocol.Position{Line: 12, Character: 7}}, // .gone 13:8
+		{"System", goneCodeIndex(mat, "System struct", 0), protocol.Position{Line: 2, Character: 5}},           // .gone 3:6, declaration line
+		{"Entity", goneCodeIndex(mat, "Entity int", 0), protocol.Position{Line: 6, Character: 1}},              // .gone 7:2
+		{"Other", goneCodeIndex(mat, "Other int", 0), protocol.Position{Line: 8, Character: 1}},                // .gone 9:2
+		{"s.Entity", goneCodeIndex(mat, "s.Entity", 0) + len("s."), protocol.Position{Line: 12, Character: 7}}, // .gone 13:8
 	} {
 		pos, err := m.OffsetPosition(tc.off)
 		if err != nil {
@@ -164,7 +164,7 @@ func (s *System) Use() {
 
 	// Definition returns the range of the field name: its end is the offset
 	// just after the identifier.
-	start := strings.Index(mat, "Entity int")
+	start := goneCodeIndex(mat, "Entity int", 0)
 	rng, err := m.OffsetRange(start, start+len("Entity"))
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +206,7 @@ type B struct {
 	m, _ := goneMaterialized(t, gonePath, mat)
 	m.SetGoneSource([]byte(gone))
 
-	pos, err := m.OffsetPosition(strings.LastIndex(mat, "Value int"))
+	pos, err := m.OffsetPosition(goneCodeLastIndex(mat, "Value int"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ type System struct {
 	uri := protocol.URIFromPath(gonePath)
 	m := protocol.NewMapper(uri, []byte(mat))
 
-	start := strings.Index(mat, "Entity int")
+	start := goneCodeIndex(mat, "Entity int", 0)
 	rng, err := m.OffsetRange(start, start+len("Entity"))
 	if err != nil {
 		t.Fatal(err)
@@ -388,7 +388,7 @@ func F() {}
 		"SetX":        {Line: 8, Character: 1}, // the next generated declaration has its own
 		"F()":         {Line: 3, Character: 5}, // user code is unaffected
 	} {
-		pos, err := m.OffsetPosition(strings.Index(src, s))
+		pos, err := m.OffsetPosition(goneCodeIndex(src, s, 0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,7 +398,7 @@ func F() {}
 	}
 
 	// The location definition reports for GetX: an empty range at the entity.
-	start := strings.Index(src, "GetX")
+	start := goneCodeIndex(src, "GetX", 0)
 	rng, err := m.OffsetRange(start, start+len("GetX"))
 	if err != nil {
 		t.Fatal(err)
@@ -442,7 +442,7 @@ func f() (small, big []int) {
 
 	// The second `big` in the materialized text is the declaration's own
 	// line (.gone 7), not the result parameter on .gone 3.
-	off := strings.Index(mat, "big = []int")
+	off := goneCodeIndex(mat, "big = []int", 0)
 	pos, err := m.OffsetPosition(off)
 	if err != nil {
 		t.Fatal(err)
@@ -492,15 +492,15 @@ type T struct {
 	m, _ := goneMaterialized(t, gonePath, mat)
 	m.SetGoneSource([]byte(gone))
 
-	meta := strings.Index(mat, "MetaTag")
+	meta := goneCodeIndex(mat, "MetaTag", 0)
 	if !m.GoneGenerated(meta) {
 		t.Error("GoneGenerated(MetaTag) = false, want true: lowering generated the field")
 	}
-	arch := strings.Index(mat, "Archetype")
+	arch := goneCodeIndex(mat, "Archetype", 0)
 	if !m.GoneGenerated(arch) {
 		t.Error("GoneGenerated(Archetype) = false, want true: lowering generated the field")
 	}
-	f := strings.Index(mat, "F *int")
+	f := goneCodeIndex(mat, "F *int", 0)
 	if m.GoneGenerated(f) {
 		t.Error("GoneGenerated(F) = true, want false: F is the user's field")
 	}
